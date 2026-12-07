@@ -4,7 +4,9 @@
 
 将 GitHub 上的 `SKILL.md` 提炼为可复用的知识与方法，保存为 Obsidian 笔记或 Agent Skill。Skill 提取采用“来源台账 → 跨章节重组 → 双向语义审计”，保留原理、理由、步骤、示例教训、例外与依赖，避免逐章英译中、照抄和无依据扩写。
 
-## 2.6.1：失败留痕与整单元致谢排除核验
+## 2.6.2：合成缺台账处置定点修复（继承 2.6.1 失败留痕与整单元致谢排除核验）
+
+- 合成校验遇到 `missing_disposition` / `unknown_source_reference` 等可定点修复的台账闭合错误时，自动执行**最多 1 次** `stage='synthesis-repair'` 修复调用，将缺失单元与上一次草稿回灌模型补齐处置；修复结果仍须完整通过既有 `validate_distillation()` 与 `meta` 校验，不放松验收门槛，不改写台账，不失效既有成功缓存，修复过程记入 diagnostics 事件流。
 
 - 新 Skill 使用封闭结构 `semantic_distillation_v2`、`extract_v14` 与 `semantic_audit_v5`。旧 `semantic_distillation_v1` 产物仍按原契约审计和渲染；其他来源类型仍使用 `extract_v11`。版本标记协议变化，不是质量阈值。
 - 最终正文可重新组织标题、合并跨章节的知识，不要求每个原章节都变成一段解释，也不强迫概念知识变成执行规则。必要命令、参数、数值保真，正文不反复附原文引句。
