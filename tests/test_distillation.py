@@ -314,5 +314,109 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(inv_err[0]['keys'], ['reason', 'unit_id'])
         self.assertEqual(inv_err[0]['problems'], ['missing_source_id', 'empty_reason'])
 
+    def test_call_json_uses_json_mode_and_falls_back_when_unsupported(self):
+        ok_resp = SimpleNamespace(
+            model='test/one',
+            choices=[SimpleNamespace(finish_reason='stop', message=SimpleNamespace(content='{"ok": true}'))],
+        )
+        cfg = {'llm': {'model': 'test/one', 'max_retries': 0}}
+        with patch('litellm.completion', return_value=ok_resp) as comp, \
+             patch.object(d, 'resolve_llm_credentials', return_value={'model': 'test/one', 'api_key': 'local-test-key'}), \
+             patch.object(d, '_LAST_REQUEST_AT', 0):
+            res = d._call_json('sys', 'usr', cfg, 'synthesis')
+        self.assertEqual(res, {'ok': True})
+        self.assertEqual(comp.call_args.kwargs.get('response_format'), {'type': 'json_object'})
+
+        # Fallback when provider rejects response_format
+        with patch('litellm.completion', side_effect=[ValueError('response_format not supported'), ok_resp]) as comp, \
+             patch.object(d, 'resolve_llm_credentials', return_value={'model': 'test/one', 'api_key': 'local-test-key'}), \
+             patch.object(d, '_LAST_REQUEST_AT', 0):
+            res = d._call_json('sys', 'usr', cfg, 'synthesis')
+        self.assertEqual(res, {'ok': True})
+        self.assertEqual(comp.call_count, 2)
+        self.assertNotIn('response_format', comp.call_args_list[1].kwargs)
+
+        # Explicitly disabled via config
+        cfg_off = {'llm': {'model': 'test/one', 'max_retries': 0, 'json_mode': False}}
+        with patch('litellm.completion', return_value=ok_resp) as comp, \
+             patch.object(d, 'resolve_llm_credentials', return_value={'model': 'test/one', 'api_key': 'local-test-key'}), \
+             patch.object(d, '_LAST_REQUEST_AT', 0):
+            d._call_json('sys', 'usr', cfg_off, 'synthesis')
+        self.assertNotIn('response_format', comp.call_args.kwargs)
+
+    def test_synthesis_repair_input_is_slimmed_to_relevant_spans_only(self):
+        inv, good_syn = self.responses()
+        broken_syn = {
+            'meta': dict(good_syn['meta']),
+            'sections': [{'id': 's1', 'title': '受理边界', 'items': [
+                {'id': 'k1', 'text': '退款业务不适用此限制。', 'source_ids': ['u0002']},
+            ]}],
+            'uncovered': [],
+            'excluded': [],
+        }
+        with patch.object(d, '_call_json', side_effect=[inv, broken_syn, good_syn]) as call:
+            d.distill_skill(str(self.raw), self.info, self.cfg)
+        repair_prompt = call.call_args_list[2].args[1]
+        self.assertIn('"valid_unit_ids": ["u0001", "u0002"]', repair_prompt)
+        self.assertIn('"relevant_source_spans"', repair_prompt)
+        self.assertNotIn('"source_spans"', repair_prompt)
+        self.assertNotIn('Refunds are exempt', repair_prompt)
+        self.assertIn('Reject unpaid orders', repair_prompt)
+
+    def test_inventory_missing_span_triggers_single_repair_and_succeeds(self):
+        inv, good_syn = self.responses()
+        broken_inv = {'units': [inv['units'][0]], 'ignored_spans': []}
+        with patch.object(d, '_call_json', side_effect=[broken_inv, inv, good_syn]) as call:
+            drafts = d.distill_skill(str(self.raw), self.info, self.cfg)
+        self.assertEqual(call.call_count, 3)
+        self.assertEqual(call.call_args_list[1].args[3], 'inventory-repair')
+        self.assertIn('"missing_span_ids"', call.call_args_list[1].args[1])
+        self.assertTrue(drafts[0]['extract_complete'])
+
+    def test_inventory_repair_capped_at_one_attempt(self):
+        inv, _ = self.responses()
+        broken_inv = {'units': [inv['units'][0]], 'ignored_spans': []}
+        with patch.object(d, '_call_json', side_effect=[broken_inv, json.loads(json.dumps(broken_inv))]) as call:
+            with self.assertRaises(d.DistillationError) as ctx:
+                d.distill_skill(str(self.raw), self.info, self.cfg)
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual(ctx.exception.stage, 'inventory-validate')
+        self.assertTrue(any(e.get('code') == 'inventory_disposition' for e in (ctx.exception.validation_errors or [])))
+
+    def test_invalid_excluded_and_meta_expose_structured_diagnostics(self):
+        inv, good_syn = self.responses()
+        bad_exc = {
+            'meta': dict(good_syn['meta']),
+            'sections': [{'id': 's1', 'title': '受理边界', 'items': [
+                {'id': 'k1', 'text': '退款业务不适用此限制。', 'source_ids': ['u0002']},
+            ]}],
+            'uncovered': [],
+            'excluded': [{'source_id': 'u0001', 'reason_code': 'wrong', 'span_ids': ['p0001'], 'source_quote': 'NOT_FOUND', 'reason': ''}],
+        }
+        with patch.object(d, '_call_json', side_effect=[inv, bad_exc]):
+            with self.assertRaises(d.DistillationError) as ctx:
+                d.distill_skill(str(self.raw), self.info, self.cfg)
+        exc_errs = [e for e in (ctx.exception.validation_errors or []) if e.get('code') == 'invalid_excluded']
+        self.assertEqual(len(exc_errs), 1)
+        self.assertEqual(exc_errs[0]['path'], 'excluded[0]')
+        self.assertIn('invalid_reason_code', exc_errs[0]['problems'])
+        self.assertIn('empty_reason', exc_errs[0]['problems'])
+        self.assertIn('quote_not_in_spans', exc_errs[0]['problems'])
+
+        bad_meta_syn = dict(good_syn, meta={'name': '只有名字'})
+        with patch.object(d, '_call_json', side_effect=[inv, bad_meta_syn]):
+            with self.assertRaises(d.DistillationError) as ctx2:
+                d.distill_skill(str(self.raw), self.info, self.cfg)
+        meta_errs = [e for e in (ctx2.exception.validation_errors or []) if e.get('code') == 'invalid_meta']
+        self.assertEqual(meta_errs[0]['problems'], ['empty_intent'])
+        self.assertEqual(meta_errs[0]['keys'], ['name'])
+
+    def test_detect_model_drift(self):
+        from skillmind.diagnostics import detect_model_drift
+        self.assertTrue(detect_model_drift('deepseek/deepseek-chat', 'deepseek-flash'))
+        self.assertFalse(detect_model_drift('deepseek/deepseek-chat', 'deepseek-chat'))
+        self.assertFalse(detect_model_drift('openai/gpt-4o', 'gpt-4o-2024-08-06'))
+        self.assertFalse(detect_model_drift('deepseek/deepseek-chat', None))
+
 
 if __name__ == '__main__': unittest.main()

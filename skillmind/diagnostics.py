@@ -60,6 +60,20 @@ def current_trace():
     return _TRACE.get()
 
 
+def detect_model_drift(requested: str | None, returned: str | None) -> bool:
+    """Return True when the provider returned a materially different model than requested."""
+    if not isinstance(requested, str) or not isinstance(returned, str):
+        return False
+    req = requested.strip().lower().rsplit('/', 1)[-1]
+    ret = returned.strip().lower().rsplit('/', 1)[-1]
+    if not req or not ret or req == ret:
+        return False
+    # Allow dated/snapshot suffixes of the same model family (e.g. gpt-4o -> gpt-4o-2024-08-06).
+    if ret.startswith(req + '-') or ret.startswith(req + ':'):
+        return False
+    return True
+
+
 def _get(value, key, default=None):
     if isinstance(value, dict):
         return value.get(key, default)

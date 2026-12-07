@@ -4,9 +4,11 @@
 
 将 GitHub 上的 `SKILL.md` 提炼为可复用的知识与方法，保存为 Obsidian 笔记或 Agent Skill。Skill 提取采用“来源台账 → 跨章节重组 → 双向语义审计”，保留原理、理由、步骤、示例教训、例外与依赖，避免逐章英译中、照抄和无依据扩写。
 
-## 2.6.3：合成缺台账处置定点修复加固（继承 2.6.1 失败留痕与整单元致谢排除核验）
+## 2.7.0：台账/合成双向定点修复、JSON Mode 与精确结构化诊断
 
-- 合成校验遇到 `missing_disposition` / `unknown_source_reference` / `invalid_uncovered` 等可定点修复的台账闭合与字段错误时，自动执行**最多 2 次** `stage='synthesis-repair'` 修复调用，将缺失单元、`invalid_uncovered` 精确路径与键名问题、以及上一次草稿回灌模型补齐处置；修复提示显式写死 `uncovered`（`source_id` + `reason`）与 `excluded` 字段格式；修复结果仍须完整通过既有 `validate_distillation()` 与 `meta` 校验，不放松验收门槛，不改写台账，不失效既有成功缓存，修复过程记入 diagnostics 事件流。
+- **提示消歧与生成约束**：消解 `_SYNTHESIS_TASK` 中「删除空洞介绍」与「purpose 单元须进入台账闭合」的指令冲突；`_call_json()` 默认启用 `response_format={"type": "json_object"}` 并在遇到不支持该参数的 provider 时自动降级回退（亦可通过 `llm.json_mode: false` 关闭）。
+- **双向定点修复与瘦身**：`synthesis-repair`（上限 2 次）改为仅回灌 `previous_synthesis`、`missing_units`、`valid_unit_ids` 与缺失单元关联的 `relevant_source_spans`，避免长文档修复输入膨胀；`_inventory()` 对称新增最多 1 次 `stage='inventory-repair'` 定点修复，覆盖漏 `span_id`、重复归属与未知 `span_id` 引用。
+- **结构化字段诊断与模型漂移提示**：在不改变 `extraction_trace_v1` 封闭 schema 的前提下，为 `uncovered`、`excluded`、`meta` 与 `inventory` 校验失败补齐精确到路径与键名的结构化 `validation_errors`（不记录原文正文）；新增 `detect_model_drift()`，当返回模型与请求模型实质不一致时在控制台给出显式提示。
 
 - 新 Skill 使用封闭结构 `semantic_distillation_v2`、`extract_v14` 与 `semantic_audit_v5`。旧 `semantic_distillation_v1` 产物仍按原契约审计和渲染；其他来源类型仍使用 `extract_v11`。版本标记协议变化，不是质量阈值。
 - 最终正文可重新组织标题、合并跨章节的知识，不要求每个原章节都变成一段解释，也不强迫概念知识变成执行规则。必要命令、参数、数值保真，正文不反复附原文引句。

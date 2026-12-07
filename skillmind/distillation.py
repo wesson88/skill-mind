@@ -16,7 +16,7 @@ from pathlib import Path
 from skillmind.config import SKILL_PROMPT_VERSION as CURRENT_PROMPT_VERSION, EXTRACT_CACHE_DIR, resolve_llm_credentials
 from skillmind.parser import _read_text_auto
 from skillmind.reviewer import save_draft
-from skillmind.diagnostics import DistillationError, TraceRecorder, current_trace
+from skillmind.diagnostics import DistillationError, TraceRecorder, current_trace, detect_model_drift
 
 LEGACY_SCHEMA_VERSION = 'semantic_distillation_v1'
 SCHEMA_VERSION = 'semantic_distillation_v2'
@@ -259,7 +259,17 @@ def has_reusable_distillation_cache(source_hash: str, cfg: dict) -> bool:
     return _cached_drafts(source_hash, cfg) is not None
 
 
-def _call_json(system: str, user: str, cfg: dict, stage: str) -> dict:
+def _json_mode_enabled(cfg: dict) -> bool:
+    llm = cfg.get('llm', {}) if isinstance(cfg.get('llm'), dict) else {}
+    profile = cfg.get('llm_profiles', {}).get('extract', {}) if isinstance(cfg.get('llm_profiles'), dict) else {}
+    if isinstance(profile, dict) and 'json_mode' in profile and profile['json_mode'] is not None:
+        return bool(profile['json_mode'])
+    if 'json_mode' in llm and llm['json_mode'] is not None:
+        return bool(llm['json_mode'])
+    return True
+
+
+def _call_json(system: str, user: str, cfg: dict, stage: str, *, console=None) -> dict:
     """Use the configured extraction provider; reject incomplete response bodies."""
     global _LAST_REQUEST_AT
     from litellm import completion
@@ -277,6 +287,8 @@ def _call_json(system: str, user: str, cfg: dict, stage: str) -> dict:
         raise DistillationError(f'{stage} credentials unavailable', stage=stage, category='provider') from exc
     if trace:
         trace.protect_credentials(creds)
+    use_json_mode = _json_mode_enabled(cfg)
+    drift_warned = False
     for attempt in range(settings['max_retries'] + 1):
         response = None
         category = 'provider'
@@ -285,9 +297,28 @@ def _call_json(system: str, user: str, cfg: dict, stage: str) -> dict:
             if wait > 0: time.sleep(wait)
             _LAST_REQUEST_AT = time.monotonic()
             kwargs = {k: creds[k] for k in ('model', 'api_key', 'api_base') if k in creds}
-            response = completion(**kwargs, messages=[{'role': 'system', 'content': system}, {'role': 'user', 'content': user}],
-                                  timeout=settings['timeout'], max_tokens=settings['max_tokens'], temperature=settings['temperature'])
+            call_kwargs = {
+                'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': user}],
+                'timeout': settings['timeout'],
+                'max_tokens': settings['max_tokens'],
+                'temperature': settings['temperature'],
+            }
+            if use_json_mode:
+                try:
+                    response = completion(**kwargs, **call_kwargs, response_format={'type': 'json_object'})
+                except Exception as rf_exc:
+                    if isinstance(rf_exc, TypeError) or 'response_format' in str(rf_exc).lower():
+                        use_json_mode = False
+                        response = completion(**kwargs, **call_kwargs)
+                    else:
+                        raise
+            else:
+                response = completion(**kwargs, **call_kwargs)
             category = 'response'
+            returned_model = getattr(response, 'model', None)
+            if console and not drift_warned and detect_model_drift(creds.get('model'), returned_model):
+                drift_warned = True
+                console.print(f'  [yellow]模型漂移提示：请求 {creds.get("model")}，实际返回 {returned_model}[/yellow]')
             if response.choices[0].finish_reason not in ('stop', 'end_turn'):
                 raise DistillationError(f'{stage} did not finish completely', stage=stage, category=category)
             raw = response.choices[0].message.content or ''
@@ -336,7 +367,7 @@ meta.intent 只描述原始方法的目的、适用范围和边界；不要把�
 源案例提炼条件、做法、结果与教训；必要命令、参数、API 名称、数值必须准确保留，不搬运无必要的大段示例。
 不要复写示例提交哈希、虚构项目路径、每句英文描述或整段对话；以泛称代替不影响方法的演示标识，不得另编一个新值。若案例的教训就是某个值/差异，该含义与关键值仍要保留。
 台账中的 shell/CLI 命令必须保留可执行的完整语法，可以集中成执行片段并配自己的说明，不能把案例中的命令误当装饰删去，也不能只保留工具名称。命令内必须的参数/变量/路径按来源核对；无需复制整段案例叙事或示例提交值。
-提炼必须改变知识组织，而不只是改标题或语言：将分散的理由、动作、判断、例外关联成完整机制，每一节承担不同作用；删除重复句和仅复述“本技能名为……”的介绍。正文使用自己的连贯表述，避免来源内容依次出现的摘要拼盘。
+提炼必须改变知识组织，而不只是改标题或语言：将分散的理由、动作、判断、例外关联成完整机制，每一节承担不同作用；删除重复句和仅复述“本技能名为……”的空洞套话，但须将来源的核心目的与适用边界提炼进正文并关联对应 purpose 单元的 source_ids。正文使用自己的连贯表述，避免来源内容依次出现的摘要拼盘。
 每个实质性主张必须由 source_ids 指向台账单元。合并多个单元仍要保留其不同含义；同一要点尽量仅表述一次。
 建议不能变强制，案例常数不能变通用阈值，来源没有的因果/适用范围/工具/步骤不可补写。
 正文不要混入来源引文、unit id、覆盖清单和内部审计说明；这些独立存在数据证据中。
@@ -353,14 +384,27 @@ _SYNTHESIS_REPAIR_TASK = '''上一次提炼草稿未通过台账闭合校验：�
    - 或诚实登记到 uncovered：每项必须严格使用 {"source_id": "u0001", "reason": "非空具体原因"}（键名必须是 source_id，不得写成 id 或 unit_id；source_id 必须在 source_units 中存在且不重复；reason 必须为非空字符串）；
    - 或仅对纯致谢/上游 credits 登记到 excluded：每项固定 5 个字段 {"source_id": "u0001", "reason_code": "attribution", "span_ids": ["p0001"], "source_quote": "原文精确摘录", "reason": "具体排除理由"}；没有排除时必须为 []。
 2. 即便 purpose/适用范围已写入 meta.intent，仍须进入上述三种处置之一，meta 不代替台账闭合。
-3. 移除或修正所有 unknown_source_ids，source_ids 仅允许引用 source_units 中的真实 id；修正 invalid_uncovered 中指出的每一条非法 uncovered 记录。
-4. 禁止拆分、重编号或改写 source_units 与 source_spans；不得编造来源中不存在的内容；不得将混合了方法知识的单元登记为 excluded。
+3. 移除或修正所有 unknown_source_ids，source_ids 仅允许引用 valid_unit_ids 中的真实 id；修正 invalid_uncovered 中指出的每一条非法 uncovered 记录。
+4. 禁止拆分、重编号或改写台账单元与原文片段（relevant_source_spans 仅提供缺失单元关联的原文片段供核对）；不得编造来源中不存在的内容；不得将混合了方法知识的单元登记为 excluded。
 输出格式与原合成阶段完全一致，严格输出 JSON 对象。
 修复上下文：
 '''
 
-# 拍脑袋上限初值（2026-12-07，依据 python-project-structure 实测：首轮修复偶发写错 uncovered 键名需二次定向纠偏；后续按实测再调）
+_INVENTORY_REPAIR_TASK = '''上一次来源台账梳理未通过闭合校验：存在未归属的来源片段（missing_span_ids）、同时进入 units 与 ignored_spans 的冲突片段（overlap_span_ids）或引用了本批不存在的片段 id（unknown_span_ids）。
+请在保留既有有效台账单元的基础上，仅修复这些 span 归属与引用问题，输出本批完整的严格 JSON（包含 units 与 ignored_spans）。
+要求：
+1. 输入 batch_spans 中的每个 span_id 必须恰好归入 units[].span_ids 或 ignored_spans[].span_id 之一，不得遗漏也不得重复归属。
+2. span_ids 仅允许引用本批 batch_spans 中的真实 id；kind 仅允许 purpose/concept/principle/procedure/decision/constraint/exception/pitfall/example/dependency。
+3. 纯致谢/credits 须作为独立 unit 记录，不得藏入 ignored_spans；ignored_spans 每项必须含唯一有效 span_id 与非空 reason。
+输出格式与原台账阶段完全一致，严格输出 JSON 对象。
+修复上下文：
+'''
+
+# 拍脑袋上限初值（2026-12-07）：
+# - synthesis: 依据 python-project-structure 实测首轮修复偶发写错 uncovered 键名需二次定向纠偏；后续按实测再调
+# - inventory: 与 synthesis 对称，先给 1 次定点修复避免长文档单批漏 span 直接全量失败
 _MAX_SYNTHESIS_REPAIRS = 2
+_MAX_INVENTORY_REPAIRS = 1
 
 _REPAIRABLE_ERROR_PREFIXES = (
     'source units without a synthesis disposition:',
@@ -448,6 +492,49 @@ def _collect_synthesis_issues(payload: dict, units: list[dict], errors: list[str
                 }
                 invalid_uncovered.append(entry)
                 issues.append(entry)
+    excluded_rows = payload.get('excluded')
+    if isinstance(excluded_rows, list):
+        span_text = {s['id']: s.get('text') for s in payload.get('source_spans', []) if isinstance(s, dict) and isinstance(s.get('id'), str)}
+        unit_by_id = {u['id']: u for u in units}
+        seen_excluded: set[str] = set()
+        expected_excluded_keys = {'source_id', 'reason_code', 'span_ids', 'source_quote', 'reason'}
+        for idx, row in enumerate(excluded_rows):
+            if not isinstance(row, dict):
+                issues.append({'code': 'invalid_excluded', 'path': f'excluded[{idx}]', 'problems': ['not_an_object']})
+                continue
+            problems = []
+            if set(row) != expected_excluded_keys:
+                problems.append('invalid_fields')
+            sid = row.get('source_id')
+            if not isinstance(sid, str) or sid not in unit_by_id:
+                problems.append('invalid_source_id')
+            elif sid in seen_excluded:
+                problems.append('duplicate_source_id')
+            else:
+                seen_excluded.add(sid)
+            if row.get('reason_code') != 'attribution':
+                problems.append('invalid_reason_code')
+            if not _nonempty(row.get('reason')):
+                problems.append('empty_reason')
+            refs = row.get('span_ids')
+            unit_refs = unit_by_id[sid].get('span_ids') if isinstance(sid, str) and sid in unit_by_id else None
+            valid_refs = (isinstance(refs, list) and bool(refs) and all(isinstance(r, str) and r in span_text for r in refs)
+                          and len(set(refs)) == len(refs) and isinstance(unit_refs, list)
+                          and set(refs) <= {r for r in unit_refs if isinstance(r, str)})
+            if not valid_refs:
+                problems.append('invalid_span_ids')
+            quote = row.get('source_quote')
+            if not _nonempty(quote):
+                problems.append('empty_source_quote')
+            elif valid_refs and not any(isinstance(span_text[r], str) and quote in span_text[r] for r in refs):
+                problems.append('quote_not_in_spans')
+            if problems:
+                issues.append({
+                    'code': 'invalid_excluded',
+                    'path': f'excluded[{idx}]',
+                    'keys': sorted(str(k) for k in row.keys()),
+                    'problems': problems,
+                })
     return missing, sorted(unknown_all), invalid_uncovered, issues
 
 
@@ -455,6 +542,70 @@ def _can_repair_synthesis(errors: list[str], missing: list[str], unknown_refs: l
     if not errors or not (missing or unknown_refs or invalid_uncovered):
         return False
     return all(err.startswith(_REPAIRABLE_ERROR_PREFIXES) for err in errors)
+
+
+def _validate_inventory_batch(result: dict, batch: list[dict]) -> tuple[list[dict], list[dict], str | None, list[dict], dict]:
+    if not isinstance(result.get('units'), list) or not isinstance(result.get('ignored_spans'), list):
+        keys = sorted(str(k) for k in result.keys()) if isinstance(result, dict) else []
+        return [], [], 'inventory must contain units and ignored_spans arrays', [
+            {'code': 'invalid_inventory_shape', 'path': 'inventory', 'keys': keys}
+        ], {}
+    valid = {s['id'] for s in batch}
+    seen: set[str] = set()
+    batch_units: list[dict] = []
+    unknown_all: set[str] = set()
+    for idx, unit in enumerate(result['units']):
+        if not isinstance(unit, dict) or not isinstance(unit.get('kind'), str) or unit['kind'] not in SOURCE_KINDS or not _nonempty(unit.get('statement')):
+            problems = ['not_an_object'] if not isinstance(unit, dict) else [
+                p for p, bad in (
+                    ('invalid_kind', not isinstance(unit.get('kind'), str) or unit['kind'] not in SOURCE_KINDS),
+                    ('empty_statement', not _nonempty(unit.get('statement'))),
+                ) if bad
+            ]
+            keys = sorted(str(k) for k in unit.keys()) if isinstance(unit, dict) else []
+            return [], [], 'invalid inventory unit', [
+                {'code': 'invalid_inventory_unit', 'path': f'inventory.units[{idx}]', 'keys': keys, 'problems': problems}
+            ], {}
+        refs = unit.get('span_ids')
+        if not isinstance(refs, list) or not refs or any(not isinstance(ref, str) or ref not in valid for ref in refs):
+            unknown = sorted(ref for ref in refs if isinstance(ref, str) and ref not in valid) if isinstance(refs, list) else []
+            unknown_all.update(unknown)
+            if not isinstance(refs, list) or not refs or any(not isinstance(ref, str) for ref in refs):
+                return [], [], 'inventory references unknown spans: ' + ', '.join(unknown), [
+                    {'code': 'unknown_span_reference', 'path': f'inventory.units[{idx}].span_ids', 'span_ids': unknown}
+                ], {}
+        else:
+            seen.update(refs)
+            batch_units.append({'kind': unit['kind'], 'statement': unit['statement'], 'span_ids': refs})
+    ignored_seen: set[str] = set()
+    batch_ignored: list[dict] = []
+    for idx, row in enumerate(result['ignored_spans']):
+        if not isinstance(row, dict) or not isinstance(row.get('span_id'), str) or row['span_id'] not in valid or not _nonempty(row.get('reason')) or row['span_id'] in ignored_seen:
+            problems = ['not_an_object'] if not isinstance(row, dict) else [
+                p for p, bad in (
+                    ('invalid_span_id', not isinstance(row.get('span_id'), str) or row['span_id'] not in valid),
+                    ('duplicate_span_id', isinstance(row.get('span_id'), str) and row['span_id'] in ignored_seen),
+                    ('empty_reason', not _nonempty(row.get('reason'))),
+                ) if bad
+            ]
+            keys = sorted(str(k) for k in row.keys()) if isinstance(row, dict) else []
+            return [], [], 'invalid ignored source span', [
+                {'code': 'invalid_ignored_span', 'path': f'inventory.ignored_spans[{idx}]', 'keys': keys, 'problems': problems}
+            ], {}
+        ignored_seen.add(row['span_id'])
+        batch_ignored.append(row)
+    if unknown_all:
+        unknown_sorted = sorted(unknown_all)
+        return [], [], 'inventory references unknown spans: ' + ', '.join(unknown_sorted), [
+            {'code': 'unknown_span_reference', 'path': 'inventory.units.span_ids', 'span_ids': unknown_sorted}
+        ], {'missing_span_ids': sorted(valid - seen - ignored_seen), 'overlap_span_ids': sorted(seen & ignored_seen), 'unknown_span_ids': unknown_sorted}
+    if seen & ignored_seen or seen | ignored_seen != valid:
+        missing = sorted(valid - seen - ignored_seen)
+        overlap = sorted(seen & ignored_seen)
+        return [], [], 'inventory did not account for source spans: ' + ', '.join(missing + overlap), [
+            {'code': 'inventory_disposition', 'path': 'source_spans', 'span_ids': missing, 'conflicting_span_ids': overlap}
+        ], {'missing_span_ids': missing, 'overlap_span_ids': overlap, 'unknown_span_ids': []}
+    return batch_units, batch_ignored, None, [], {}
 
 
 def _inventory(spans: list[dict], cfg: dict, console=None) -> tuple[list[dict], list[dict]]:
@@ -471,32 +622,34 @@ def _inventory(spans: list[dict], cfg: dict, console=None) -> tuple[list[dict], 
     units, ignored = [], []
     for index, batch in enumerate(batches, 1):
         if console: console.print(f'  [dim]来源台账 {index}/{len(batches)}，{len(batch)} 段[/dim]')
-        result = _call_json(_INVENTORY_SYSTEM, _INVENTORY_TASK + json.dumps(batch, ensure_ascii=False), cfg, f'inventory-{index}')
-        if not isinstance(result.get('units'), list) or not isinstance(result.get('ignored_spans'), list):
-            raise DistillationError('inventory must contain units and ignored_spans arrays', stage='inventory-validate', category='contract')
-        valid = {s['id'] for s in batch}
-        seen = set()
-        for unit in result['units']:
-            if not isinstance(unit, dict) or not isinstance(unit.get('kind'), str) or unit['kind'] not in SOURCE_KINDS or not _nonempty(unit.get('statement')):
-                raise DistillationError('invalid inventory unit', stage='inventory-validate', category='contract')
-            refs = unit.get('span_ids')
-            if not isinstance(refs, list) or not refs or any(not isinstance(ref, str) or ref not in valid for ref in refs):
-                unknown = sorted(ref for ref in refs if isinstance(ref, str) and ref not in valid) if isinstance(refs, list) else []
-                raise DistillationError('inventory references unknown spans: ' + ', '.join(unknown), stage='inventory-validate', category='contract',
-                    validation_errors=[{'code':'unknown_span_reference','path':'inventory.units.span_ids','span_ids':unknown}])
-            seen.update(refs)
-            units.append({'id': f'u{len(units)+1:04d}', 'kind': unit['kind'], 'statement': unit['statement'], 'span_ids': refs})
-        ignored_seen = set()
-        for row in result['ignored_spans']:
-            if not isinstance(row, dict) or not isinstance(row.get('span_id'), str) or row['span_id'] not in valid or not _nonempty(row.get('reason')) or row['span_id'] in ignored_seen:
-                raise DistillationError('invalid ignored source span', stage='inventory-validate', category='contract')
-            ignored_seen.add(row['span_id']); ignored.append(row)
-        if seen & ignored_seen or seen | ignored_seen != valid:
-            missing = sorted(valid - seen - ignored_seen)
-            overlap = sorted(seen & ignored_seen)
-            raise DistillationError('inventory did not account for source spans: ' + ', '.join(missing + overlap),
-                stage='inventory-validate', category='contract',
-                validation_errors=[{'code': 'inventory_disposition', 'path': 'source_spans', 'span_ids': missing, 'conflicting_span_ids': overlap}])
+        result = _call_json(_INVENTORY_SYSTEM, _INVENTORY_TASK + json.dumps(batch, ensure_ascii=False), cfg, f'inventory-{index}', console=console)
+        batch_units, batch_ignored, err_msg, issues, repair_ctx = _validate_inventory_batch(result, batch)
+        for repair_attempt in range(1, _MAX_INVENTORY_REPAIRS + 1):
+            if not err_msg or not repair_ctx:
+                break
+            if console:
+                targets = ', '.join(repair_ctx.get('missing_span_ids') or repair_ctx.get('overlap_span_ids') or repair_ctx.get('unknown_span_ids') or [])
+                console.print(f'  [dim]来源台账第 {index} 批未闭合（{targets}），执行第 {repair_attempt}/{_MAX_INVENTORY_REPAIRS} 次定点修复[/dim]')
+            repair_input = {
+                'missing_span_ids': repair_ctx.get('missing_span_ids', []),
+                'overlap_span_ids': repair_ctx.get('overlap_span_ids', []),
+                'unknown_span_ids': repair_ctx.get('unknown_span_ids', []),
+                'previous_inventory': result,
+                'batch_spans': batch,
+            }
+            result = _call_json(
+                _INVENTORY_SYSTEM,
+                _INVENTORY_REPAIR_TASK + json.dumps(repair_input, ensure_ascii=False),
+                cfg,
+                'inventory-repair',
+                console=console,
+            )
+            batch_units, batch_ignored, err_msg, issues, repair_ctx = _validate_inventory_batch(result, batch)
+        if err_msg:
+            raise DistillationError(err_msg, stage='inventory-validate', category='contract', validation_errors=issues)
+        for u in batch_units:
+            units.append({'id': f'u{len(units)+1:04d}', 'kind': u['kind'], 'statement': u['statement'], 'span_ids': u['span_ids']})
+        ignored.extend(batch_ignored)
     return units, ignored
 
 
@@ -554,37 +707,43 @@ def _distill_skill(raw_path: str, source_info: dict, cfg: dict, console=None, *,
             raise DistillationError('empty source', stage='source-validate', category='contract')
         units, ignored = _inventory(spans, cfg, console)
         if console: console.print(f'  [dim]{len(units)} 个来源要点，重组提炼正文[/dim]')
-        result = _call_json(_SYNTHESIS_SYSTEM, _SYNTHESIS_TASK + json.dumps({'source_units': units, 'source_spans': spans}, ensure_ascii=False), cfg, 'synthesis')
+        result = _call_json(_SYNTHESIS_SYSTEM, _SYNTHESIS_TASK + json.dumps({'source_units': units, 'source_spans': spans}, ensure_ascii=False), cfg, 'synthesis', console=console)
         payload = _build_synthesis_payload(spans, units, ignored, result)
         errors = validate_distillation(payload, schema_version=SCHEMA_VERSION)
         if errors:
             missing, unknown_refs, invalid_uncovered, issues = _collect_synthesis_issues(payload, units, errors)
             unit_by_id = {u['id']: u for u in units}
+            span_by_id = {s['id']: s for s in spans}
+            valid_unit_ids = [u['id'] for u in units]
             for repair_attempt in range(1, _MAX_SYNTHESIS_REPAIRS + 1):
                 if not _can_repair_synthesis(errors, missing, unknown_refs, invalid_uncovered):
                     break
                 if console:
                     target_ids = ', '.join(missing or unknown_refs or [e['path'] for e in invalid_uncovered])
                     console.print(f'  [dim]台账处置不完整（{target_ids}），执行第 {repair_attempt}/{_MAX_SYNTHESIS_REPAIRS} 次定点修复[/dim]')
+                missing_units = [unit_by_id[uid] for uid in missing if uid in unit_by_id]
+                relevant_span_ids = {sid for u in missing_units for sid in (u.get('span_ids') or [])}
+                relevant_spans = [span_by_id[sid] for sid in sorted(relevant_span_ids) if sid in span_by_id]
                 repair_input = {
                     'missing_unit_ids': missing,
-                    'missing_units': [unit_by_id[uid] for uid in missing if uid in unit_by_id],
+                    'missing_units': missing_units,
                     'unknown_source_ids': unknown_refs,
                     'invalid_uncovered': invalid_uncovered,
+                    'valid_unit_ids': valid_unit_ids,
+                    'relevant_source_spans': relevant_spans,
                     'previous_synthesis': {
                         'meta': result.get('meta'),
                         'sections': payload['sections'],
                         'excluded': payload['excluded'],
                         'uncovered': payload['uncovered'],
                     },
-                    'source_units': units,
-                    'source_spans': spans,
                 }
                 result = _call_json(
                     _SYNTHESIS_SYSTEM,
                     _SYNTHESIS_REPAIR_TASK + json.dumps(repair_input, ensure_ascii=False),
                     cfg,
                     'synthesis-repair',
+                    console=console,
                 )
                 payload = _build_synthesis_payload(spans, units, ignored, result)
                 errors = validate_distillation(payload, schema_version=SCHEMA_VERSION)
@@ -595,8 +754,15 @@ def _distill_skill(raw_path: str, source_info: dict, cfg: dict, console=None, *,
                 raise DistillationError('; '.join(errors), stage='synthesis-validate', category='contract', validation_errors=issues)
         meta = result.get('meta')
         if not isinstance(meta, dict) or not _nonempty(meta.get('name')) or not _nonempty(meta.get('intent')):
+            meta_problems = ['not_an_object'] if not isinstance(meta, dict) else [
+                p for p, bad in (
+                    ('empty_name', not _nonempty(meta.get('name'))),
+                    ('empty_intent', not _nonempty(meta.get('intent'))),
+                ) if bad
+            ]
+            meta_keys = sorted(str(k) for k in meta.keys()) if isinstance(meta, dict) else []
             raise DistillationError('synthesis meta requires name and intent', stage='synthesis-validate', category='contract',
-                validation_errors=[{'code':'invalid_meta','path':'meta'}])
+                validation_errors=[{'code': 'invalid_meta', 'path': 'meta', 'keys': meta_keys, 'problems': meta_problems}])
         from skillmind.extractor import _assemble_draft
         draft = _assemble_draft({'meta': meta}, source_info, idx=1, total=1, prompt_version=CURRENT_PROMPT_VERSION)
         draft.update(schema_version=SCHEMA_VERSION, extract_complete=not bool(payload['uncovered']), distillation=payload)
