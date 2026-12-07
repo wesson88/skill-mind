@@ -156,5 +156,100 @@ class PipelineTests(unittest.TestCase):
         with patch('litellm.completion', return_value=response), patch.object(d, 'resolve_llm_credentials', return_value={'model': 'test/one', 'api_key': 'local-test-key'}), patch.object(d, '_LAST_REQUEST_AT', 0):
             with self.assertRaises(d.DistillationError): d._call_json('system', 'input', cfg, 'inventory')
 
+    def test_missing_disposition_triggers_single_repair_and_succeeds(self):
+        inv, good_syn = self.responses()
+        broken_syn = {
+            'meta': dict(good_syn['meta']),
+            'sections': [{'id': 's1', 'title': '受理边界', 'items': [
+                {'id': 'k1', 'text': '退款业务不适用此限制。', 'source_ids': ['u0002']},
+            ]}],
+            'uncovered': [],
+            'excluded': [],
+        }
+        with patch.object(d, '_call_json', side_effect=[inv, broken_syn, good_syn]) as call:
+            drafts = d.distill_skill(str(self.raw), self.info, self.cfg)
+        self.assertEqual(call.call_count, 3)
+        self.assertEqual(call.call_args_list[2].args[3], 'synthesis-repair')
+        repair_prompt = call.call_args_list[2].args[1]
+        self.assertIn('"missing_unit_ids": ["u0001"]', repair_prompt)
+        self.assertIn('未付款订单不得受理', repair_prompt)
+        self.assertTrue(drafts[0]['extract_complete'])
+        self.assertTrue(d.has_reusable_distillation_cache(self.info['source_hash'], self.cfg))
+
+    def test_missing_disposition_repair_capped_at_one_attempt(self):
+        inv, good_syn = self.responses()
+        broken_syn = {
+            'meta': dict(good_syn['meta']),
+            'sections': [{'id': 's1', 'title': '受理边界', 'items': [
+                {'id': 'k1', 'text': '退款业务不适用此限制。', 'source_ids': ['u0002']},
+            ]}],
+            'uncovered': [],
+            'excluded': [],
+        }
+        still_broken = json.loads(json.dumps(broken_syn))
+        with patch.object(d, '_call_json', side_effect=[inv, broken_syn, still_broken]) as call:
+            with self.assertRaises(d.DistillationError) as ctx:
+                d.distill_skill(str(self.raw), self.info, self.cfg)
+        self.assertEqual(call.call_count, 3)
+        self.assertEqual(ctx.exception.stage, 'synthesis-validate')
+        self.assertEqual(ctx.exception.category, 'contract')
+        self.assertTrue(any(e.get('code') == 'missing_disposition' and e.get('unit_ids') == ['u0001']
+                            for e in (ctx.exception.validation_errors or [])))
+        self.assertFalse(d.has_reusable_distillation_cache(self.info['source_hash'], self.cfg))
+
+    def test_non_repairable_contract_error_skips_repair(self):
+        inv, good_syn = self.responses()
+        overlapping_syn = {
+            'meta': dict(good_syn['meta']),
+            'sections': good_syn['sections'],
+            'uncovered': [{'source_id': 'u0002', 'reason': '同时被正文引用又标 uncovered'}],
+            'excluded': [],
+        }
+        with patch.object(d, '_call_json', side_effect=[inv, overlapping_syn]) as call:
+            with self.assertRaises(d.DistillationError) as ctx:
+                d.distill_skill(str(self.raw), self.info, self.cfg)
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual(ctx.exception.stage, 'synthesis-validate')
+
+    def test_repair_invalid_excluded_still_rejected(self):
+        inv, good_syn = self.responses()
+        broken_syn = {
+            'meta': dict(good_syn['meta']),
+            'sections': [{'id': 's1', 'title': '受理边界', 'items': [
+                {'id': 'k1', 'text': '退款业务不适用此限制。', 'source_ids': ['u0002']},
+            ]}],
+            'uncovered': [],
+            'excluded': [],
+        }
+        bad_excluded_repair = {
+            'meta': dict(good_syn['meta']),
+            'sections': broken_syn['sections'],
+            'uncovered': [],
+            'excluded': [{'source_id': 'u0001', 'reason_code': 'not_attribution', 'span_ids': ['p0001'], 'source_quote': 'Policy', 'reason': '试图绕过'}],
+        }
+        with patch.object(d, '_call_json', side_effect=[inv, broken_syn, bad_excluded_repair]) as call:
+            with self.assertRaises(d.DistillationError) as ctx:
+                d.distill_skill(str(self.raw), self.info, self.cfg)
+        self.assertEqual(call.call_count, 3)
+        self.assertEqual(ctx.exception.stage, 'synthesis-validate')
+        self.assertFalse(d.has_reusable_distillation_cache(self.info['source_hash'], self.cfg))
+
+    def test_unknown_source_reference_triggers_single_repair_and_succeeds(self):
+        inv, good_syn = self.responses()
+        bad_ref_syn = {
+            'meta': dict(good_syn['meta']),
+            'sections': [{'id': 's1', 'title': '受理边界', 'items': [
+                {'id': 'k1', 'text': '受理规则与例外。', 'source_ids': ['u0001', 'u0002', 'u9999']},
+            ]}],
+            'uncovered': [],
+            'excluded': [],
+        }
+        with patch.object(d, '_call_json', side_effect=[inv, bad_ref_syn, good_syn]) as call:
+            drafts = d.distill_skill(str(self.raw), self.info, self.cfg)
+        self.assertEqual(call.call_count, 3)
+        self.assertEqual(call.call_args_list[2].args[3], 'synthesis-repair')
+        self.assertIn('"unknown_source_ids": ["u9999"]', call.call_args_list[2].args[1])
+        self.assertTrue(drafts[0]['extract_complete'])
+
 
 if __name__ == '__main__': unittest.main()
