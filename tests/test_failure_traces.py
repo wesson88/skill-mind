@@ -28,7 +28,7 @@ def test_missing_disposition_error_cache_contains_exact_unit_and_response_finish
                      {'kind':'principle','statement':'Use evidence', 'span_ids':['p0001']}], 'ignored_spans': []}
     syn = {'meta':{'name':'Diagnosis','intent':'Diagnose failures'},'sections':[{'id':'s','title':'Method','items':[
         {'id':'i','text':'Use evidence','source_ids':['u0002']}]}], 'excluded':[], 'uncovered':[]}
-    with patch('litellm.completion', side_effect=[response(json.dumps(inv)), response(json.dumps(syn)), response(json.dumps(syn))]), \
+    with patch('litellm.completion', side_effect=[response(json.dumps(inv)), response(json.dumps(syn)), response(json.dumps(syn)), response(json.dumps(syn))]), \
          patch.object(d,'resolve_llm_credentials',return_value={'model':'test/model','api_key':'local-test-key'}), \
          patch.object(d.time,'sleep'), patch.object(d,'save_draft') as save:
         with pytest.raises(d.DistillationError) as caught:
@@ -39,7 +39,8 @@ def test_missing_disposition_error_cache_contains_exact_unit_and_response_finish
     assert error['finish_reason']=='stop'
     assert any(row.get('unit_ids')==['u0001'] for row in error['validation_errors'])
     events = [json.loads(p.read_text(encoding='utf-8')) for p in (tmp_path/'diagnostics').rglob('*.json')]
-    assert any(ev.get('stage') == 'synthesis-repair' and ev.get('event_type') == 'attempt' for ev in events)
+    repair_events = [ev for ev in events if ev.get('stage') == 'synthesis-repair' and ev.get('event_type') == 'attempt']
+    assert len(repair_events) == 2
     cache=json.loads(d._cache_path(source['source_hash'],cfg).read_text(encoding='utf-8'))
     assert cache['complete'] is False and cache['error']==error
     artifact=tmp_path/'diagnostics'/error['artifact_ref']
