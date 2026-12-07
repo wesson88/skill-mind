@@ -176,7 +176,7 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(drafts[0]['extract_complete'])
         self.assertTrue(d.has_reusable_distillation_cache(self.info['source_hash'], self.cfg))
 
-    def test_missing_disposition_repair_capped_at_one_attempt(self):
+    def test_missing_disposition_repair_capped_at_two_attempts(self):
         inv, good_syn = self.responses()
         broken_syn = {
             'meta': dict(good_syn['meta']),
@@ -186,11 +186,14 @@ class PipelineTests(unittest.TestCase):
             'uncovered': [],
             'excluded': [],
         }
-        still_broken = json.loads(json.dumps(broken_syn))
-        with patch.object(d, '_call_json', side_effect=[inv, broken_syn, still_broken]) as call:
+        still_broken_1 = json.loads(json.dumps(broken_syn))
+        still_broken_2 = json.loads(json.dumps(broken_syn))
+        with patch.object(d, '_call_json', side_effect=[inv, broken_syn, still_broken_1, still_broken_2]) as call:
             with self.assertRaises(d.DistillationError) as ctx:
                 d.distill_skill(str(self.raw), self.info, self.cfg)
-        self.assertEqual(call.call_count, 3)
+        self.assertEqual(call.call_count, 4)
+        self.assertEqual(call.call_args_list[2].args[3], 'synthesis-repair')
+        self.assertEqual(call.call_args_list[3].args[3], 'synthesis-repair')
         self.assertEqual(ctx.exception.stage, 'synthesis-validate')
         self.assertEqual(ctx.exception.category, 'contract')
         self.assertTrue(any(e.get('code') == 'missing_disposition' and e.get('unit_ids') == ['u0001']
@@ -250,6 +253,66 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(call.call_args_list[2].args[3], 'synthesis-repair')
         self.assertIn('"unknown_source_ids": ["u9999"]', call.call_args_list[2].args[1])
         self.assertTrue(drafts[0]['extract_complete'])
+
+    def test_invalid_uncovered_in_first_repair_recovers_on_second_repair(self):
+        inv, good_syn = self.responses()
+        broken_syn = {
+            'meta': dict(good_syn['meta']),
+            'sections': [{'id': 's1', 'title': '受理边界', 'items': [
+                {'id': 'k1', 'text': '退款业务不适用此限制。', 'source_ids': ['u0002']},
+            ]}],
+            'uncovered': [],
+            'excluded': [],
+        }
+        bad_uncovered_repair = {
+            'meta': dict(good_syn['meta']),
+            'sections': json.loads(json.dumps(broken_syn['sections'])),
+            'uncovered': [{'id': 'u0001', 'reason': '误把 source_id 写成了 id'}],
+            'excluded': [],
+        }
+        fixed_uncovered_repair = {
+            'meta': dict(good_syn['meta']),
+            'sections': json.loads(json.dumps(broken_syn['sections'])),
+            'uncovered': [{'source_id': 'u0001', 'reason': '暂未纳入正文'}],
+            'excluded': [],
+        }
+        with patch.object(d, '_call_json', side_effect=[inv, broken_syn, bad_uncovered_repair, fixed_uncovered_repair]) as call:
+            drafts = d.distill_skill(str(self.raw), self.info, self.cfg)
+        self.assertEqual(call.call_count, 4)
+        self.assertEqual(call.call_args_list[2].args[3], 'synthesis-repair')
+        self.assertEqual(call.call_args_list[3].args[3], 'synthesis-repair')
+        second_prompt = call.call_args_list[3].args[1]
+        self.assertIn('"code": "invalid_uncovered"', second_prompt)
+        self.assertIn('"path": "uncovered[0]"', second_prompt)
+        self.assertIn('"keys": ["id", "reason"]', second_prompt)
+        self.assertIn('"missing_source_id"', second_prompt)
+        self.assertFalse(drafts[0]['extract_complete'])
+
+    def test_invalid_uncovered_failure_exposes_exact_path_and_problems(self):
+        inv, good_syn = self.responses()
+        bad_uncovered = {
+            'meta': dict(good_syn['meta']),
+            'sections': [{'id': 's1', 'title': '受理边界', 'items': [
+                {'id': 'k1', 'text': '退款业务不适用此限制。', 'source_ids': ['u0002']},
+            ]}],
+            'uncovered': [{'unit_id': 'u0001', 'reason': ''}],
+            'excluded': [],
+        }
+        with patch.object(d, '_call_json', side_effect=[
+            inv,
+            json.loads(json.dumps(bad_uncovered)),
+            json.loads(json.dumps(bad_uncovered)),
+            json.loads(json.dumps(bad_uncovered)),
+        ]) as call:
+            with self.assertRaises(d.DistillationError) as ctx:
+                d.distill_skill(str(self.raw), self.info, self.cfg)
+        self.assertEqual(call.call_count, 4)
+        errs = ctx.exception.validation_errors or []
+        inv_err = [e for e in errs if e.get('code') == 'invalid_uncovered']
+        self.assertEqual(len(inv_err), 1)
+        self.assertEqual(inv_err[0]['path'], 'uncovered[0]')
+        self.assertEqual(inv_err[0]['keys'], ['reason', 'unit_id'])
+        self.assertEqual(inv_err[0]['problems'], ['missing_source_id', 'empty_reason'])
 
 
 if __name__ == '__main__': unittest.main()
