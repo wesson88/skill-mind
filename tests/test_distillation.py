@@ -418,5 +418,81 @@ class PipelineTests(unittest.TestCase):
         self.assertFalse(detect_model_drift('openai/gpt-4o', 'gpt-4o-2024-08-06'))
         self.assertFalse(detect_model_drift('deepseek/deepseek-chat', None))
 
+    def test_inventory_missing_ignored_spans_key_defaults_empty_when_all_spans_covered(self):
+        inv, good_syn = self.responses()
+        inv_without_ignored = {'units': inv['units']}
+        with patch.object(d, '_call_json', side_effect=[inv_without_ignored, good_syn]) as call:
+            drafts = d.distill_skill(str(self.raw), self.info, self.cfg)
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual(drafts[0]['distillation']['ignored_spans'], [])
+        self.assertTrue(drafts[0]['extract_complete'])
+
+    def test_inventory_invalid_shape_triggers_single_repair_and_succeeds(self):
+        inv, good_syn = self.responses()
+        bad_shape = {'units': inv['units'], 'ignored_spans': 'none'}
+        with patch.object(d, '_call_json', side_effect=[bad_shape, inv, good_syn]) as call:
+            drafts = d.distill_skill(str(self.raw), self.info, self.cfg)
+        self.assertEqual(call.call_count, 3)
+        self.assertEqual(call.call_args_list[1].args[3], 'inventory-repair')
+        self.assertIn('"invalid_shape": true', call.call_args_list[1].args[1])
+        self.assertTrue(drafts[0]['extract_complete'])
+
+    def test_disallowed_purpose_exclusion_triggers_synthesis_repair_and_succeeds(self):
+        inv, good_syn = self.responses()
+        inv['units'][0]['kind'] = 'purpose'
+        spans = d.parse_source_spans(SOURCE)
+        bad_excl_syn = {
+            'meta': dict(good_syn['meta']),
+            'sections': [{'id': 's1', 'title': '受理边界', 'items': [
+                {'id': 'k1', 'text': '退款业务不适用此限制。', 'source_ids': ['u0002']},
+            ]}],
+            'uncovered': [],
+            'excluded': [{
+                'source_id': 'u0001',
+                'reason_code': 'attribution',
+                'span_ids': [spans[0]['id']],
+                'source_quote': spans[0]['text'],
+                'reason': '误把用途当署名排除',
+            }],
+        }
+        with patch.object(d, '_call_json', side_effect=[inv, bad_excl_syn, good_syn]) as call:
+            drafts = d.distill_skill(str(self.raw), self.info, self.cfg)
+        self.assertEqual(call.call_count, 3)
+        self.assertEqual(call.call_args_list[2].args[3], 'synthesis-repair')
+        self.assertIn('"code": "disallowed_exclusion"', call.call_args_list[2].args[1])
+        self.assertIn('"purpose_unit_excluded"', call.call_args_list[2].args[1])
+        self.assertTrue(drafts[0]['extract_complete'])
+
+    def test_disallowed_exclusion_still_fails_after_repair_cap(self):
+        inv, good_syn = self.responses()
+        inv['units'][0]['statement'] = 'Use when checking unpaid orders'
+        spans = d.parse_source_spans(SOURCE)
+        bad_excl_syn = {
+            'meta': dict(good_syn['meta']),
+            'sections': [{'id': 's1', 'title': '受理边界', 'items': [
+                {'id': 'k1', 'text': '退款业务不适用此限制。', 'source_ids': ['u0002']},
+            ]}],
+            'uncovered': [],
+            'excluded': [{
+                'source_id': 'u0001',
+                'reason_code': 'attribution',
+                'span_ids': [spans[0]['id']],
+                'source_quote': spans[0]['text'],
+                'reason': '误排触发描述',
+            }],
+        }
+        with patch.object(d, '_call_json', side_effect=[
+            inv,
+            json.loads(json.dumps(bad_excl_syn)),
+            json.loads(json.dumps(bad_excl_syn)),
+            json.loads(json.dumps(bad_excl_syn)),
+        ]) as call:
+            with self.assertRaises(d.DistillationError) as ctx:
+                d.distill_skill(str(self.raw), self.info, self.cfg)
+        self.assertEqual(call.call_count, 4)
+        self.assertEqual(ctx.exception.stage, 'synthesis-validate')
+        errs = ctx.exception.validation_errors or []
+        self.assertTrue(any(e.get('code') == 'disallowed_exclusion' and 'trigger_or_description_excluded' in e.get('problems', []) for e in errs))
+
 
 if __name__ == '__main__': unittest.main()
