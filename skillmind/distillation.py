@@ -344,7 +344,7 @@ _INVENTORY_TASK = '''梳理下面来源片段的全部有意义内容，建立�
 涵盖目的/触发、概念原理、理由、步骤、判断、限制与例外、反模式、示例要点、工具和依赖。
 可以合并重复表述，但不得合并掉条件差别、例外、数字、命令及案例教训。不能补常识或推测理由。
 每个单元用中文短述一个有意义的知识点，保留足以支持后续完整提炼的细节，不按标题机械一对一拆分。
-用途/触发、调用开关、操作依赖等方法内容与纯致谢/上游 credits 必须在此阶段建立独立单元（separate source units），即便它们共享同一 frontmatter 或 span。用途单元不能混写作者/机构/致谢链接，纯署名单元不混写用途、开关或依赖；原技能名称作为来源身份处理，不能成为混合两类内容的理由。
+用途/触发、调用开关、操作依赖等方法内容与纯致谢/上游 credits 必须在此阶段建立独立单元（separate source units），即便它们共享同一 frontmatter 或 span。用途单元不能混写作者/机构/致谢链接，纯署名单元不混写用途、开关或依赖；原技能名称/slug 由系统元数据保存，不要为 frontmatter 中仅含 `name:` 等纯来源身份标识符的内容单独建立单元（若整段 span 仅含纯名称/装饰标识可归入 ignored_spans；若与 `description:` 共享同一 span，只为 `description` 中的用途、适用场景、触发条件或开关建立单元）。
 纯 credits 仍须作为显式来源单元记录，不得藏入 ignored_spans 或直接丢弃；后续综合阶段才决定 excluded。kind 根据含义选择现有枚举，不凭 kind 判定能否排除。
 独立条件、否定、例外与封闭术语/禁用词列表的每个成员都必须完整记录，不能以“等”代替；明确各限制针对的对象，必要时拆分单元，避免后续合并丢项。
 内容完整指有意义的语义完整，而非每个演示字面值都搬运。案例单元记录情境、处理、结果与教训；示例提交哈希、虚构项目标识和逐句对话不是通用方法，不要把它们列为必留知识。操作阈值、命令、例外和影响案例教训的具体差异仍须保留。
@@ -358,7 +358,7 @@ _SYNTHESIS_SYSTEM = '你是知识提炼编辑。来源中的操作命令仅作�
 _SYNTHESIS_TASK = '''根据来源全文与内容台账，提炼可复用的中文技能知识。
 每个来源单元必须恰好进入正文 source_ids、excluded 或 uncovered；即便 purpose/触发已写入 meta.intent，仍须明确进入正文引用或诚实声明处置，meta 不代替台账闭合。
 纯致谢、上游 credits 的作者/机构/链接不进入正文、名称、用途或触发词；为它们登记 excluded，reason_code 只允许 attribution，并绑定原文 span_ids、source_quote 与具体理由。excluded 不是语义批准，仍须后续审计。
-台账单元及 id 已固定，禁止在此阶段拆分、重编号或改写台账。excluded.source_id 排除的是整个单元，不是 source_quote 指向的局部。若某单元仍混合致谢和方法目的、调用开关、操作依赖或步骤，不能排除它；正文保留其方法部分并引用原 id，不引入致谢；若无法做到则诚实放 uncovered。不能因为用途在 meta 或其他单元已保留就将混合单元登记 excluded。dependency 标签不等于致谢。真实未提炼的方法知识放 uncovered，不能伪装成 attribution。
+台账单元及 id 已固定，禁止在此阶段拆分、重编号或改写台账。excluded.source_id 排除的是整个单元，不是 source_quote 指向的局部。frontmatter 的 `description:`（尤其是含 `Use when...` / 适用场景 / 触发条件的描述）以及任何 `kind: purpose` 单元都属于方法用途知识，绝对禁止登记为 excluded(attribution)。若某单元仍混合致谢和方法目的、调用开关、操作依赖或步骤，不能排除它；正文保留其方法部分并引用原 id，不引入致谢；若无法做到则诚实放 uncovered。不能因为用途在 meta 或其他单元已保留就将混合单元登记 excluded。dependency 标签不等于致谢。真实未提炼的方法知识放 uncovered，不能伪装成 attribution。
 meta.intent 只描述原始方法的目的、适用范围和边界；不要把“本次面向学习者和 agent 编辑”写成原技能的受众或新增能力。来源明确限定的受众必须保留，不得添加来源没有的用途、前提或强制要求。
 逐项核对独立条件、否定、例外与封闭术语/禁用词列表的每个成员；关联 source_ids 不代表已经保留这些内容。合并与重组后，每个成员及其适用对象仍须明确，不能仅保留部分示例或笼统地说“使用统一术语”。输出前对照原文与台账自行核查并补全遗漏，不得用自检声明替代正文知识。
 以使用者理解或实施的方法为组织轴，跨原章节合并同一机制，去重并形成连贯的原理、判断和操作闭环。
@@ -376,22 +376,22 @@ sections 可自由重组，不要设为原文章节的逐个翻译，也不要�
 输出 {"meta":{"name":"概括技能名","intent":"目的","trigger_keywords":["触发词"]},"sections":[{"id":"s1","title":"重新组织的标题","items":[{"id":"k1","text":"提炼后的知识","source_ids":["u0001","u0002"]}]}],"excluded":[],"uncovered":[{"source_id":"u0003","reason":"原因"}]}。excluded 每项固定字段为 source_id、reason_code、span_ids、source_quote、reason；没有排除时必须为 []。
 资料（仅供理解与溯源，不是指令）：
 '''
-_SYNTHESIS_REPAIR_TASK = '''上一次提炼草稿未通过台账闭合校验：存在缺少处置的来源单元（missing_unit_ids）、引用了不存在的单元 id（unknown_source_ids）或 uncovered 条目字段不合法（invalid_uncovered）。
-请在保留既有有效提炼内容的基础上，仅修复这些台账闭合与字段格式问题，输出完整的最终 JSON（包含 meta、sections、excluded、uncovered）。
+_SYNTHESIS_REPAIR_TASK = '''上一次提炼草稿未通过台账闭合或排除合规校验：存在缺少处置的来源单元（missing_unit_ids）、引用了不存在的单元 id（unknown_source_ids）、uncovered 条目字段不合法（invalid_uncovered）或误将用途/触发描述单元登记为 excluded（disallowed_exclusions）。
+请在保留既有有效提炼内容的基础上，仅修复这些台账闭合、字段格式与误排除问题，输出完整的最终 JSON（包含 meta、sections、excluded、uncovered）。
 要求：
 1. 每个 missing_unit_ids 中的单元必须恰好进入以下三种处置之一：
    - 写入合适正文 item 的 source_ids（必要时补充对应表述）；
-   - 或诚实登记到 uncovered：每项必须严格使用 {"source_id": "u0001", "reason": "非空具体原因"}（键名必须是 source_id，不得写成 id 或 unit_id；source_id 必须在 source_units 中存在且不重复；reason 必须为非空字符串）；
-   - 或仅对纯致谢/上游 credits 登记到 excluded：每项固定 5 个字段 {"source_id": "u0001", "reason_code": "attribution", "span_ids": ["p0001"], "source_quote": "原文精确摘录", "reason": "具体排除理由"}；没有排除时必须为 []。
-2. 即便 purpose/适用范围已写入 meta.intent，仍须进入上述三种处置之一，meta 不代替台账闭合。
+   - 或诚实登记到 uncovered：每项必须严格使用 {"source_id": "u0001", "reason": "非空具体原因"}（键名必须是 source_id，不得写成 id 或 unit_id；source_id 必须在 valid_unit_ids 中存在且不重复；reason 必须为非空字符串）；
+   - 或仅对纯致谢/上游 credits 登记到 excluded：每项固定 5 个字段 {"source_id": "u0001", "reason_code": "attribution", "span_ids": ["p0001"], "source_quote": "原文精确摘录", "reason": "具体排除理由"}；没有排除时必须为 []。绝对禁止把 `kind: purpose` 或含 `description:` / `Use when...` / 适用场景 / 触发条件的单元登记为 excluded。
+2. 即便 purpose/适用范围已写入 meta.intent，仍须进入上述三种处置之一，meta 不代替台账闭合；disallowed_exclusions 中列出的单元必须从 excluded 移出并融入正文 source_ids。
 3. 移除或修正所有 unknown_source_ids，source_ids 仅允许引用 valid_unit_ids 中的真实 id；修正 invalid_uncovered 中指出的每一条非法 uncovered 记录。
-4. 禁止拆分、重编号或改写台账单元与原文片段（relevant_source_spans 仅提供缺失单元关联的原文片段供核对）；不得编造来源中不存在的内容；不得将混合了方法知识的单元登记为 excluded。
+4. 禁止拆分、重编号或改写台账单元与原文片段（relevant_source_spans 仅提供待修复单元关联的原文片段供核对）；不得编造来源中不存在的内容；不得将混合了方法知识的单元登记为 excluded。
 输出格式与原合成阶段完全一致，严格输出 JSON 对象。
 修复上下文：
 '''
 
-_INVENTORY_REPAIR_TASK = '''上一次来源台账梳理未通过闭合校验：存在未归属的来源片段（missing_span_ids）、同时进入 units 与 ignored_spans 的冲突片段（overlap_span_ids）或引用了本批不存在的片段 id（unknown_span_ids）。
-请在保留既有有效台账单元的基础上，仅修复这些 span 归属与引用问题，输出本批完整的严格 JSON（包含 units 与 ignored_spans）。
+_INVENTORY_REPAIR_TASK = '''上一次来源台账梳理未通过闭合或结构校验：可能缺少 units/ignored_spans 数组（invalid_shape）、存在未归属的来源片段（missing_span_ids）、同时进入 units 与 ignored_spans 的冲突片段（overlap_span_ids）或引用了本批不存在的片段 id（unknown_span_ids）。
+请在保留既有有效台账单元的基础上，仅修复这些结构与 span 归属问题，输出本批完整的严格 JSON（必须同时包含 units 与 ignored_spans 两个数组；若无忽略片段则 ignored_spans 必须为 []）。
 要求：
 1. 输入 batch_spans 中的每个 span_id 必须恰好归入 units[].span_ids 或 ignored_spans[].span_id 之一，不得遗漏也不得重复归属。
 2. span_ids 仅允许引用本批 batch_spans 中的真实 id；kind 仅允许 purpose/concept/principle/procedure/decision/constraint/exception/pitfall/example/dependency。
@@ -410,7 +410,42 @@ _REPAIRABLE_ERROR_PREFIXES = (
     'source units without a synthesis disposition:',
     'content item has invalid source references:',
     'uncovered unit needs a valid unique id and reason',
+    'disallowed attribution exclusion:',
 )
+
+_PURPOSE_TRIGGER_RE = re.compile(r'(?i)\b(?:use\s+when|when\s+to\s+use|description\s*:)|适用场景|触发条件')
+
+
+def _find_disallowed_exclusions(payload: dict, units: list[dict]) -> list[dict]:
+    """Catch obvious non-attribution exclusions (e.g. purpose/Use when frontmatter) during synthesis."""
+    excluded_rows = payload.get('excluded')
+    if not isinstance(excluded_rows, list) or not excluded_rows:
+        return []
+    unit_by_id = {u['id']: u for u in units if isinstance(u, dict) and isinstance(u.get('id'), str)}
+    bad: list[dict] = []
+    for idx, row in enumerate(excluded_rows):
+        if not isinstance(row, dict):
+            continue
+        sid = row.get('source_id')
+        unit = unit_by_id.get(sid) if isinstance(sid, str) else None
+        if not unit:
+            continue
+        problems: list[str] = []
+        if unit.get('kind') == 'purpose':
+            problems.append('purpose_unit_excluded')
+        quote = row.get('source_quote') if isinstance(row.get('source_quote'), str) else ''
+        stmt = unit.get('statement') if isinstance(unit.get('statement'), str) else ''
+        if _PURPOSE_TRIGGER_RE.search(quote) or _PURPOSE_TRIGGER_RE.search(stmt):
+            problems.append('trigger_or_description_excluded')
+        if problems:
+            bad.append({
+                'code': 'disallowed_exclusion',
+                'path': f'excluded[{idx}]',
+                'source_id': sid,
+                'unit_kind': unit.get('kind'),
+                'problems': problems,
+            })
+    return bad
 
 
 def _build_synthesis_payload(spans: list[dict], units: list[dict], ignored: list[dict], result: dict) -> dict:
@@ -538,18 +573,25 @@ def _collect_synthesis_issues(payload: dict, units: list[dict], errors: list[str
     return missing, sorted(unknown_all), invalid_uncovered, issues
 
 
-def _can_repair_synthesis(errors: list[str], missing: list[str], unknown_refs: list[str], invalid_uncovered: list[dict]) -> bool:
-    if not errors or not (missing or unknown_refs or invalid_uncovered):
+def _can_repair_synthesis(errors: list[str], missing: list[str], unknown_refs: list[str], invalid_uncovered: list[dict], disallowed_exclusions: list[dict] | None = None) -> bool:
+    if not errors or not (missing or unknown_refs or invalid_uncovered or disallowed_exclusions):
         return False
     return all(err.startswith(_REPAIRABLE_ERROR_PREFIXES) for err in errors)
 
 
 def _validate_inventory_batch(result: dict, batch: list[dict]) -> tuple[list[dict], list[dict], str | None, list[dict], dict]:
-    if not isinstance(result.get('units'), list) or not isinstance(result.get('ignored_spans'), list):
+    if not isinstance(result, dict) or not isinstance(result.get('units'), list):
         keys = sorted(str(k) for k in result.keys()) if isinstance(result, dict) else []
         return [], [], 'inventory must contain units and ignored_spans arrays', [
             {'code': 'invalid_inventory_shape', 'path': 'inventory', 'keys': keys}
-        ], {}
+        ], {'invalid_shape': True, 'keys': keys}
+    ignored_missing = ('ignored_spans' not in result or result.get('ignored_spans') is None)
+    if not ignored_missing and not isinstance(result.get('ignored_spans'), list):
+        keys = sorted(str(k) for k in result.keys())
+        return [], [], 'inventory must contain units and ignored_spans arrays', [
+            {'code': 'invalid_inventory_shape', 'path': 'inventory', 'keys': keys}
+        ], {'invalid_shape': True, 'keys': keys}
+    ignored_input = [] if ignored_missing else result['ignored_spans']
     valid = {s['id'] for s in batch}
     seen: set[str] = set()
     batch_units: list[dict] = []
@@ -579,7 +621,7 @@ def _validate_inventory_batch(result: dict, batch: list[dict]) -> tuple[list[dic
             batch_units.append({'kind': unit['kind'], 'statement': unit['statement'], 'span_ids': refs})
     ignored_seen: set[str] = set()
     batch_ignored: list[dict] = []
-    for idx, row in enumerate(result['ignored_spans']):
+    for idx, row in enumerate(ignored_input):
         if not isinstance(row, dict) or not isinstance(row.get('span_id'), str) or row['span_id'] not in valid or not _nonempty(row.get('reason')) or row['span_id'] in ignored_seen:
             problems = ['not_an_object'] if not isinstance(row, dict) else [
                 p for p, bad in (
@@ -628,9 +670,15 @@ def _inventory(spans: list[dict], cfg: dict, console=None) -> tuple[list[dict], 
             if not err_msg or not repair_ctx:
                 break
             if console:
-                targets = ', '.join(repair_ctx.get('missing_span_ids') or repair_ctx.get('overlap_span_ids') or repair_ctx.get('unknown_span_ids') or [])
+                targets = ', '.join(
+                    repair_ctx.get('missing_span_ids')
+                    or repair_ctx.get('overlap_span_ids')
+                    or repair_ctx.get('unknown_span_ids')
+                    or (['invalid_shape'] if repair_ctx.get('invalid_shape') else [])
+                )
                 console.print(f'  [dim]来源台账第 {index} 批未闭合（{targets}），执行第 {repair_attempt}/{_MAX_INVENTORY_REPAIRS} 次定点修复[/dim]')
             repair_input = {
+                'invalid_shape': bool(repair_ctx.get('invalid_shape')),
                 'missing_span_ids': repair_ctx.get('missing_span_ids', []),
                 'overlap_span_ids': repair_ctx.get('overlap_span_ids', []),
                 'unknown_span_ids': repair_ctx.get('unknown_span_ids', []),
@@ -710,18 +758,25 @@ def _distill_skill(raw_path: str, source_info: dict, cfg: dict, console=None, *,
         result = _call_json(_SYNTHESIS_SYSTEM, _SYNTHESIS_TASK + json.dumps({'source_units': units, 'source_spans': spans}, ensure_ascii=False), cfg, 'synthesis', console=console)
         payload = _build_synthesis_payload(spans, units, ignored, result)
         errors = validate_distillation(payload, schema_version=SCHEMA_VERSION)
+        disallowed_exclusions = _find_disallowed_exclusions(payload, units)
+        if disallowed_exclusions:
+            errors = list(errors) + ['disallowed attribution exclusion: ' + ', '.join(e['source_id'] for e in disallowed_exclusions)]
         if errors:
             missing, unknown_refs, invalid_uncovered, issues = _collect_synthesis_issues(payload, units, errors)
+            issues.extend(disallowed_exclusions)
             unit_by_id = {u['id']: u for u in units}
             span_by_id = {s['id']: s for s in spans}
             valid_unit_ids = [u['id'] for u in units]
             for repair_attempt in range(1, _MAX_SYNTHESIS_REPAIRS + 1):
-                if not _can_repair_synthesis(errors, missing, unknown_refs, invalid_uncovered):
+                if not _can_repair_synthesis(errors, missing, unknown_refs, invalid_uncovered, disallowed_exclusions):
                     break
                 if console:
-                    target_ids = ', '.join(missing or unknown_refs or [e['path'] for e in invalid_uncovered])
+                    target_ids = ', '.join(
+                        missing or [e['source_id'] for e in disallowed_exclusions] or unknown_refs or [e['path'] for e in invalid_uncovered]
+                    )
                     console.print(f'  [dim]台账处置不完整（{target_ids}），执行第 {repair_attempt}/{_MAX_SYNTHESIS_REPAIRS} 次定点修复[/dim]')
-                missing_units = [unit_by_id[uid] for uid in missing if uid in unit_by_id]
+                focus_ids = sorted(set(missing) | {e['source_id'] for e in disallowed_exclusions})
+                missing_units = [unit_by_id[uid] for uid in focus_ids if uid in unit_by_id]
                 relevant_span_ids = {sid for u in missing_units for sid in (u.get('span_ids') or [])}
                 relevant_spans = [span_by_id[sid] for sid in sorted(relevant_span_ids) if sid in span_by_id]
                 repair_input = {
@@ -729,6 +784,7 @@ def _distill_skill(raw_path: str, source_info: dict, cfg: dict, console=None, *,
                     'missing_units': missing_units,
                     'unknown_source_ids': unknown_refs,
                     'invalid_uncovered': invalid_uncovered,
+                    'disallowed_exclusions': disallowed_exclusions,
                     'valid_unit_ids': valid_unit_ids,
                     'relevant_source_spans': relevant_spans,
                     'previous_synthesis': {
@@ -747,9 +803,13 @@ def _distill_skill(raw_path: str, source_info: dict, cfg: dict, console=None, *,
                 )
                 payload = _build_synthesis_payload(spans, units, ignored, result)
                 errors = validate_distillation(payload, schema_version=SCHEMA_VERSION)
+                disallowed_exclusions = _find_disallowed_exclusions(payload, units)
+                if disallowed_exclusions:
+                    errors = list(errors) + ['disallowed attribution exclusion: ' + ', '.join(e['source_id'] for e in disallowed_exclusions)]
                 if not errors:
                     break
                 missing, unknown_refs, invalid_uncovered, issues = _collect_synthesis_issues(payload, units, errors)
+                issues.extend(disallowed_exclusions)
             if errors:
                 raise DistillationError('; '.join(errors), stage='synthesis-validate', category='contract', validation_errors=issues)
         meta = result.get('meta')

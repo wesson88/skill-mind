@@ -4,7 +4,11 @@
 
 将 GitHub 上的 `SKILL.md` 提炼为可复用的知识与方法，保存为 Obsidian 笔记或 Agent Skill。Skill 提取采用“来源台账 → 跨章节重组 → 双向语义审计”，保留原理、理由、步骤、示例教训、例外与依赖，避免逐章英译中、照抄和无依据扩写。
 
-## 2.7.0：台账/合成双向定点修复、JSON Mode 与精确结构化诊断
+## 2.7.1：台账形状容错、纯身份去冗与合成期误排除拦截（基于 2.7.0）
+
+- **台账形状容错**：当单批台账 `units` 已合法覆盖本批全部 `span_ids` 而仅省略 `ignored_spans` 键时，自动按 `ignored_spans: []` 处理（零多余调用）；若仍缺 span 或形状异常（`invalid_inventory_shape`），纳入 `inventory-repair` 最多 1 次定点修复。
+- **纯来源身份去冗**：`_INVENTORY_TASK` 明确不单独为 frontmatter 中的纯技能名/slug（`name:`）建立无处安放的纯身份 unit，避免落入 `uncovered` 触发 `extract_complete=false`。
+- **合成期误排除拦截**：合成阶段自动拦截将 `kind: purpose` 或含 `description:` / `Use when...` / 适用场景 / 触发条件的单元登记为 `excluded(attribution)`，经 `synthesis-repair` 定点改回正文 `source_ids`（不放松审计门）。
 
 - **提示消歧与生成约束**：消解 `_SYNTHESIS_TASK` 中「删除空洞介绍」与「purpose 单元须进入台账闭合」的指令冲突；`_call_json()` 默认启用 `response_format={"type": "json_object"}` 并在遇到不支持该参数的 provider 时自动降级回退（亦可通过 `llm.json_mode: false` 关闭）。
 - **双向定点修复与瘦身**：`synthesis-repair`（上限 2 次）改为仅回灌 `previous_synthesis`、`missing_units`、`valid_unit_ids` 与缺失单元关联的 `relevant_source_spans`，避免长文档修复输入膨胀；`_inventory()` 对称新增最多 1 次 `stage='inventory-repair'` 定点修复，覆盖漏 `span_id`、重复归属与未知 `span_id` 引用。
