@@ -38,11 +38,12 @@ _TRACE: ContextVar[TraceRecorder | None] = ContextVar('skillmind_trace', default
 class DistillationError(RuntimeError):
     """An extraction failure with explicit classification and a safe trace link."""
 
-    def __init__(self, message, *, stage=None, category=None, validation_errors=None):
+    def __init__(self, message, *, stage=None, category=None, validation_errors=None, finish_reason=None):
         super().__init__(message)
         self.stage = stage
         self.category = category
         self.validation_errors = list(validation_errors) if validation_errors is not None else None
+        self.finish_reason = finish_reason
         self.diagnostic = None
 
 

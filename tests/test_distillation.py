@@ -494,5 +494,90 @@ class PipelineTests(unittest.TestCase):
         errs = ctx.exception.validation_errors or []
         self.assertTrue(any(e.get('code') == 'disallowed_exclusion' and 'trigger_or_description_excluded' in e.get('problems', []) for e in errs))
 
+    def test_length_finish_reason_surfaces_and_does_not_retry_same_input(self):
+        response = SimpleNamespace(choices=[SimpleNamespace(finish_reason='length', message=SimpleNamespace(content='{"meta":'))])
+        cfg = {'llm': {'model': 'test/one', 'max_retries': 2}}
+        with patch('litellm.completion', return_value=response) as comp, \
+             patch.object(d, 'resolve_llm_credentials', return_value={'model': 'test/one', 'api_key': 'local-test-key'}), \
+             patch.object(d, '_LAST_REQUEST_AT', 0):
+            with self.assertRaises(d.DistillationError) as ctx:
+                d._call_json('system', 'input', cfg, 'synthesis')
+        self.assertEqual(comp.call_count, 1)
+        self.assertEqual(ctx.exception.finish_reason, 'length')
+        self.assertIn('finish_reason=length', str(ctx.exception))
+
+    def test_batched_synthesis_splits_by_threshold_merges_and_summarizes_global_meta(self):
+        inv, _ = self.responses()
+        cfg = {'llm': {'model': 'test/one', 'max_retries': 0, 'synthesis_batch_units': 1}}
+        syn_b1 = {
+            'meta': {'name': '局部1', 'intent': '前半用途', 'trigger_keywords': ['订单']},
+            'sections': [{'id': 's1', 'title': '受理前置', 'items': [
+                {'id': 'k1', 'text': '未付款订单不得受理。', 'source_ids': ['u0001']},
+            ]}],
+            'uncovered': [], 'excluded': [],
+        }
+        syn_b2 = {
+            'meta': {'name': '局部2', 'intent': '后半用途', 'trigger_keywords': ['退款']},
+            'sections': [{'id': 's1', 'title': '例外边界', 'items': [
+                {'id': 'k1', 'text': '退款业务不受未付款限制。', 'source_ids': ['u0002']},
+            ]}],
+            'uncovered': [], 'excluded': [],
+        }
+        meta_merged = {'meta': {'name': '订单与退款受理边界', 'intent': '完整覆盖订单受理与退款例外', 'trigger_keywords': ['订单', '退款']}}
+        with patch.object(d, '_call_json', side_effect=[inv, syn_b1, syn_b2, meta_merged]) as call:
+            drafts = d.distill_skill(str(self.raw), self.info, cfg)
+        self.assertEqual(call.call_count, 4)
+        self.assertEqual([c.args[3] for c in call.call_args_list], ['inventory-1', 'synthesis-1', 'synthesis-2', 'synthesis-meta'])
+        self.assertIn('严禁将未分到本批的其他单元', call.call_args_list[1].args[1])
+        self.assertIn('严禁将未分到本批的其他单元', call.call_args_list[2].args[1])
+        dist = drafts[0]['distillation']
+        self.assertEqual([s['id'] for s in dist['sections']], ['s0001', 's0002'])
+        self.assertEqual([s['items'][0]['id'] for s in dist['sections']], ['k0001', 'k0002'])
+        self.assertEqual(drafts[0]['meta']['name'], '订单与退款受理边界')
+        self.assertTrue(drafts[0]['extract_complete'])
+
+    def test_length_truncation_halves_batch_and_merges_without_retrying(self):
+        inv, _ = self.responses()
+        length_err = d.DistillationError('synthesis did not finish completely (finish_reason=length)', stage='synthesis', category='response', finish_reason='length')
+        syn_left = {
+            'meta': {'name': '左半', 'intent': '前半', 'trigger_keywords': ['订单']},
+            'sections': [{'id': 's1', 'title': '受理前置', 'items': [
+                {'id': 'k1', 'text': '未付款订单不得受理。', 'source_ids': ['u0001']},
+            ]}],
+            'uncovered': [], 'excluded': [],
+        }
+        syn_right = {
+            'meta': {'name': '右半', 'intent': '后半', 'trigger_keywords': ['退款']},
+            'sections': [{'id': 's1', 'title': '例外边界', 'items': [
+                {'id': 'k1', 'text': '退款业务不受未付款限制。', 'source_ids': ['u0002']},
+            ]}],
+            'uncovered': [], 'excluded': [],
+        }
+        meta_merged = {'meta': {'name': '全局合并技能', 'intent': '覆盖全部规则与例外', 'trigger_keywords': ['订单', '退款']}}
+        with patch.object(d, '_call_json', side_effect=[inv, length_err, syn_left, syn_right, meta_merged]) as call:
+            drafts = d.distill_skill(str(self.raw), self.info, self.cfg)
+        self.assertEqual([c.args[3] for c in call.call_args_list], ['inventory-1', 'synthesis', 'synthesisa', 'synthesisb', 'synthesis-meta'])
+        self.assertTrue(drafts[0]['extract_complete'])
+        self.assertEqual(drafts[0]['meta']['name'], '全局合并技能')
+
+    def test_length_truncation_on_single_unit_fails_explicitly_without_recursion(self):
+        inv, _ = self.responses()
+        inv['units'] = [inv['units'][0]]
+        used = set(inv['units'][0]['span_ids'])
+        inv['ignored_spans'] = [{'span_id': s['id'], 'reason': '仅测试单要点'} for s in d.parse_source_spans(SOURCE) if s['id'] not in used]
+        length_err = d.DistillationError('synthesis did not finish completely (finish_reason=length)', stage='synthesis', category='response', finish_reason='length')
+        with patch.object(d, '_call_json', side_effect=[inv, length_err]) as call:
+            with self.assertRaises(d.DistillationError) as ctx:
+                d.distill_skill(str(self.raw), self.info, self.cfg)
+        self.assertEqual(call.call_count, 2)
+        self.assertIn('finish_reason=length', str(ctx.exception))
+        self.assertIn('cannot split further', str(ctx.exception))
+
+    def test_batched_synthesis_invalid_threshold_rejected(self):
+        cfg = {'llm': {'model': 'test/one', 'synthesis_batch_units': 0}}
+        with self.assertRaises(d.DistillationError) as ctx:
+            d.distill_skill(str(self.raw), self.info, cfg)
+        self.assertEqual(ctx.exception.stage, 'configuration-validate')
+
 
 if __name__ == '__main__': unittest.main()

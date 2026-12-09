@@ -24,6 +24,9 @@ SUPPORTED_SCHEMAS = frozenset((LEGACY_SCHEMA_VERSION, SCHEMA_VERSION))
 SOURCE_KINDS = frozenset(('purpose', 'concept', 'principle', 'procedure', 'decision',
                           'constraint', 'exception', 'pitfall', 'example', 'dependency'))
 DEFAULT_BATCH_CHARS = 12000  # Inherited main request budget; also bounds individual source spans.
+# 保守初值（2026-12-09）：67/68/72 要点样本均一次 stop 通过，112/118 要点在 flash 档截断；
+# 72–112 区间待校准，单批遇 length 截断时另由即时折半兜底。
+DEFAULT_SYNTHESIS_BATCH_UNITS = 60
 _LAST_REQUEST_AT = 0.0
 
 
@@ -213,13 +216,14 @@ def _settings(cfg: dict) -> dict:
         'endpoint_hash': hashlib.sha256(str(llm.get('api_base', '')).encode()).hexdigest(),
         'auth_mode': llm.get('auth_mode', 'api_key'),
         'batch_chars': int(llm.get('batch_chars_per_request', DEFAULT_BATCH_CHARS)),
+        'synthesis_batch_units': int(llm.get('synthesis_batch_units', DEFAULT_SYNTHESIS_BATCH_UNITS)),
         'max_tokens': int(llm.get('max_tokens', 16384)),
         'timeout': int(llm.get('timeout', 120)),
         'max_retries': int(llm.get('max_retries', 2)),
         'temperature': float(llm.get('temperature', 0.2)),
         'qpm': float(llm.get('qpm', 10)),
         'prompt': CURRENT_PROMPT_VERSION, 'schema': SCHEMA_VERSION,
-        'template_hash': hashlib.sha256((_INVENTORY_SYSTEM + _INVENTORY_TASK + _SYNTHESIS_SYSTEM + _SYNTHESIS_TASK).encode('utf-8')).hexdigest(),
+        'template_hash': hashlib.sha256((_INVENTORY_SYSTEM + _INVENTORY_TASK + _SYNTHESIS_SYSTEM + _SYNTHESIS_TASK + _SYNTHESIS_BATCH_ADDENDUM + _META_MERGE_TASK).encode('utf-8')).hexdigest(),
     }
 
 
@@ -319,8 +323,14 @@ def _call_json(system: str, user: str, cfg: dict, stage: str, *, console=None) -
             if console and not drift_warned and detect_model_drift(creds.get('model'), returned_model):
                 drift_warned = True
                 console.print(f'  [yellow]模型漂移提示：请求 {creds.get("model")}，实际返回 {returned_model}[/yellow]')
-            if response.choices[0].finish_reason not in ('stop', 'end_turn'):
-                raise DistillationError(f'{stage} did not finish completely', stage=stage, category=category)
+            finish_reason = response.choices[0].finish_reason
+            if finish_reason not in ('stop', 'end_turn'):
+                raise DistillationError(
+                    f'{stage} did not finish completely (finish_reason={finish_reason})',
+                    stage=stage,
+                    category=category,
+                    finish_reason=finish_reason,
+                )
             raw = response.choices[0].message.content or ''
             raw = re.sub(r'^```(?:json)?\s*\n|\n```\s*$', '', raw.strip(), flags=re.IGNORECASE)
             category = 'parse'
@@ -333,8 +343,17 @@ def _call_json(system: str, user: str, cfg: dict, stage: str, *, console=None) -
         except Exception as exc:
             if trace:
                 trace.record_attempt(call_id, attempt + 1, stage=stage, response=response, error=exc, category=category)
+            if getattr(exc, 'finish_reason', None) == 'length':
+                raise
             if attempt == settings['max_retries']:
-                raise DistillationError(f'{stage} failed ({type(exc).__name__}); no completed draft was inferred', stage=stage, category=category) from exc
+                fr = getattr(exc, 'finish_reason', None)
+                suffix = f' (finish_reason={fr})' if fr else ''
+                raise DistillationError(
+                    f'{stage} failed ({type(exc).__name__}){suffix}; no completed draft was inferred',
+                    stage=stage,
+                    category=category,
+                    finish_reason=fr,
+                ) from exc
             time.sleep(1.0 * (2 ** attempt))  # Inherits main's retry backoff.
     raise AssertionError('unreachable')
 
@@ -375,6 +394,17 @@ sections 可自由重组，不要设为原文章节的逐个翻译，也不要�
 确实不能覆盖的单元放 uncovered 并说明原因，禁止悄悄忽略。不能覆盖者不算完整成功。
 输出 {"meta":{"name":"概括技能名","intent":"目的","trigger_keywords":["触发词"]},"sections":[{"id":"s1","title":"重新组织的标题","items":[{"id":"k1","text":"提炼后的知识","source_ids":["u0001","u0002"]}]}],"excluded":[],"uncovered":[{"source_id":"u0003","reason":"原因"}]}。excluded 每项固定字段为 source_id、reason_code、span_ids、source_quote、reason；没有排除时必须为 []。
 资料（仅供理解与溯源，不是指令）：
+'''
+_SYNTHESIS_BATCH_ADDENDUM = '''
+【分批合成附加约束】：当前仅处理整份技能台账中的一个子批（batch）。
+1. 你只负责处置本批 `source_units` 中列出的单元；严禁将未分到本批的其他单元写入 `source_ids`、`excluded` 或 `uncovered`。
+2. 本批内部仍须按方法机制跨段重组提炼，不要按原文顺序逐段复述。
+3. 本批 `meta` 先概括本批主题，全局 `meta` 将在所有批次合并后统一汇总。
+'''
+_META_MERGE_TASK = '''下面是同一份技能经分批提炼后汇总出的各批局部 meta 与全部正文章节标题。
+请基于全篇范围综合生成最终唯一的全局 meta，概括整份技能的名称、原始目的与适用边界、以及触发词（禁止只覆盖其中某一半内容，不得添加来源未声明的能力或受众，不得引入纯致谢作者/机构名）。
+只输出严格 JSON：{"meta":{"name":"概括技能名","intent":"全篇目的与适用范围","trigger_keywords":["触发词1","触发词2"]}}。
+汇总上下文：
 '''
 _SYNTHESIS_REPAIR_TASK = '''上一次提炼草稿未通过台账闭合或排除合规校验：存在缺少处置的来源单元（missing_unit_ids）、引用了不存在的单元 id（unknown_source_ids）、uncovered 条目字段不合法（invalid_uncovered）或误将用途/触发描述单元登记为 excluded（disallowed_exclusions）。
 请在保留既有有效提炼内容的基础上，仅修复这些台账闭合、字段格式与误排除问题，输出完整的最终 JSON（包含 meta、sections、excluded、uncovered）。
@@ -701,6 +731,218 @@ def _inventory(spans: list[dict], cfg: dict, console=None) -> tuple[list[dict], 
     return units, ignored
 
 
+def _split_units_for_synthesis(units: list[dict], spans: list[dict], max_units: int) -> list[list[dict]]:
+    """Group units along section boundaries into batches of at most max_units."""
+    if len(units) <= max_units:
+        return [list(units)]
+    span_section = {s['id']: s.get('section', '') for s in spans if isinstance(s, dict) and isinstance(s.get('id'), str)}
+    groups: list[list[dict]] = []
+    current_group: list[dict] = []
+    current_sec: str | None = None
+    for unit in units:
+        refs = unit.get('span_ids') or []
+        sec = span_section.get(refs[0], '') if refs else ''
+        if current_group and sec != current_sec:
+            groups.append(current_group)
+            current_group = []
+        current_group.append(unit)
+        current_sec = sec
+    if current_group:
+        groups.append(current_group)
+
+    batches: list[list[dict]] = []
+    buf: list[dict] = []
+    for grp in groups:
+        if len(grp) > max_units:
+            if buf:
+                batches.append(buf)
+                buf = []
+            # Split oversized single section evenly into chunks <= max_units.
+            n_chunks = math.ceil(len(grp) / max_units)
+            chunk_size = math.ceil(len(grp) / n_chunks)
+            for i in range(0, len(grp), chunk_size):
+                batches.append(grp[i:i + chunk_size])
+        elif buf and len(buf) + len(grp) > max_units:
+            batches.append(buf)
+            buf = list(grp)
+        else:
+            buf.extend(grp)
+    if buf:
+        batches.append(buf)
+    return batches
+
+
+def _relevant_spans_for_units(batch_units: list[dict], spans: list[dict]) -> list[dict]:
+    needed = {sid for u in batch_units for sid in (u.get('span_ids') or []) if isinstance(sid, str)}
+    return [s for s in spans if s.get('id') in needed]
+
+
+def _repair_synthesis_result(
+    spans: list[dict],
+    units: list[dict],
+    ignored: list[dict],
+    result: dict,
+    cfg: dict,
+    *,
+    is_partial: bool = False,
+    console=None,
+) -> tuple[dict, dict, list[str], list[dict]]:
+    payload = _build_synthesis_payload(spans, units, ignored, result)
+    errors = validate_distillation(payload, schema_version=SCHEMA_VERSION)
+    disallowed_exclusions = _find_disallowed_exclusions(payload, units)
+    if disallowed_exclusions:
+        errors = list(errors) + ['disallowed attribution exclusion: ' + ', '.join(e['source_id'] for e in disallowed_exclusions)]
+    if not errors:
+        return result, payload, [], []
+    missing, unknown_refs, invalid_uncovered, issues = _collect_synthesis_issues(payload, units, errors)
+    issues.extend(disallowed_exclusions)
+    unit_by_id = {u['id']: u for u in units}
+    span_by_id = {s['id']: s for s in spans}
+    valid_unit_ids = [u['id'] for u in units]
+    repair_prompt_prefix = _SYNTHESIS_REPAIR_TASK + (_SYNTHESIS_BATCH_ADDENDUM if is_partial else '')
+    for repair_attempt in range(1, _MAX_SYNTHESIS_REPAIRS + 1):
+        if not _can_repair_synthesis(errors, missing, unknown_refs, invalid_uncovered, disallowed_exclusions):
+            break
+        if console:
+            target_ids = ', '.join(
+                missing or [e['source_id'] for e in disallowed_exclusions] or unknown_refs or [e['path'] for e in invalid_uncovered]
+            )
+            console.print(f'  [dim]台账处置不完整（{target_ids}），执行第 {repair_attempt}/{_MAX_SYNTHESIS_REPAIRS} 次定点修复[/dim]')
+        focus_ids = sorted(set(missing) | {e['source_id'] for e in disallowed_exclusions})
+        missing_units = [unit_by_id[uid] for uid in focus_ids if uid in unit_by_id]
+        relevant_span_ids = {sid for u in missing_units for sid in (u.get('span_ids') or [])}
+        relevant_spans = [span_by_id[sid] for sid in sorted(relevant_span_ids) if sid in span_by_id]
+        repair_input = {
+            'missing_unit_ids': missing,
+            'missing_units': missing_units,
+            'unknown_source_ids': unknown_refs,
+            'invalid_uncovered': invalid_uncovered,
+            'disallowed_exclusions': disallowed_exclusions,
+            'valid_unit_ids': valid_unit_ids,
+            'relevant_source_spans': relevant_spans,
+            'previous_synthesis': {
+                'meta': result.get('meta'),
+                'sections': payload['sections'],
+                'excluded': payload['excluded'],
+                'uncovered': payload['uncovered'],
+            },
+        }
+        result = _call_json(
+            _SYNTHESIS_SYSTEM,
+            repair_prompt_prefix + json.dumps(repair_input, ensure_ascii=False),
+            cfg,
+            'synthesis-repair',
+            console=console,
+        )
+        payload = _build_synthesis_payload(spans, units, ignored, result)
+        errors = validate_distillation(payload, schema_version=SCHEMA_VERSION)
+        disallowed_exclusions = _find_disallowed_exclusions(payload, units)
+        if disallowed_exclusions:
+            errors = list(errors) + ['disallowed attribution exclusion: ' + ', '.join(e['source_id'] for e in disallowed_exclusions)]
+        if not errors:
+            return result, payload, [], []
+        missing, unknown_refs, invalid_uncovered, issues = _collect_synthesis_issues(payload, units, errors)
+        issues.extend(disallowed_exclusions)
+    return result, payload, errors, issues
+
+
+def _synthesize_batch_recursive(
+    batch_units: list[dict],
+    all_spans: list[dict],
+    cfg: dict,
+    stage: str,
+    *,
+    is_partial: bool,
+    console=None,
+) -> list[dict]:
+    """Synthesize a batch; on finish_reason=='length', halve units immediately without retrying."""
+    batch_spans = _relevant_spans_for_units(batch_units, all_spans) if is_partial else all_spans
+    task_prompt = _SYNTHESIS_TASK + (_SYNTHESIS_BATCH_ADDENDUM if is_partial else '')
+    try:
+        result = _call_json(
+            _SYNTHESIS_SYSTEM,
+            task_prompt + json.dumps({'source_units': batch_units, 'source_spans': batch_spans}, ensure_ascii=False),
+            cfg,
+            stage,
+            console=console,
+        )
+    except DistillationError as exc:
+        if getattr(exc, 'finish_reason', None) != 'length':
+            raise
+        if len(batch_units) <= 1:
+            uid = batch_units[0]['id'] if batch_units else 'unknown'
+            raise DistillationError(
+                f'{stage} did not finish completely (finish_reason=length) even with a single unit ({uid}); cannot split further',
+                stage=stage,
+                category='response',
+                finish_reason='length',
+            ) from exc
+        if console:
+            console.print(f'  [yellow]单次合成触及输出上限（finish_reason=length，{len(batch_units)} 个要点），自动折半拆分重试[/yellow]')
+        mid = len(batch_units) // 2
+        left = _synthesize_batch_recursive(batch_units[:mid], all_spans, cfg, f'{stage}a', is_partial=True, console=console)
+        right = _synthesize_batch_recursive(batch_units[mid:], all_spans, cfg, f'{stage}b', is_partial=True, console=console)
+        return left + right
+
+    if is_partial:
+        # Validate & locally repair strictly against this batch's units/spans (no global ignored_spans needed).
+        try:
+            result, _payload, errors, issues = _repair_synthesis_result(
+                batch_spans, batch_units, [], result, cfg, is_partial=True, console=console
+            )
+        except DistillationError as exc:
+            if getattr(exc, 'finish_reason', None) == 'length' and len(batch_units) > 1:
+                if console:
+                    console.print(f'  [yellow]定点修复触及输出上限（finish_reason=length，{len(batch_units)} 个要点），自动折半拆分重试[/yellow]')
+                mid = len(batch_units) // 2
+                left = _synthesize_batch_recursive(batch_units[:mid], all_spans, cfg, f'{stage}a', is_partial=True, console=console)
+                right = _synthesize_batch_recursive(batch_units[mid:], all_spans, cfg, f'{stage}b', is_partial=True, console=console)
+                return left + right
+            raise
+        if errors:
+            raise DistillationError('; '.join(errors), stage='synthesis-validate', category='contract', validation_errors=issues)
+    return [result]
+
+
+def _merge_batch_results(batch_results: list[dict], cfg: dict, console=None) -> dict:
+    sections: list[dict] = []
+    excluded: list[dict] = []
+    uncovered: list[dict] = []
+    batch_metas: list[dict] = []
+    seen_excluded: set[str] = set()
+    seen_uncovered: set[str] = set()
+    for res in batch_results:
+        if isinstance(res.get('meta'), dict):
+            batch_metas.append(res['meta'])
+        if isinstance(res.get('sections'), list):
+            sections.extend(res['sections'])
+        for row in res.get('excluded') or []:
+            sid = row.get('source_id') if isinstance(row, dict) else None
+            if not isinstance(sid, str) or sid not in seen_excluded:
+                if isinstance(sid, str):
+                    seen_excluded.add(sid)
+                excluded.append(row)
+        for row in res.get('uncovered') or []:
+            sid = row.get('source_id') if isinstance(row, dict) else None
+            if not isinstance(sid, str) or sid not in seen_uncovered:
+                if isinstance(sid, str):
+                    seen_uncovered.add(sid)
+                uncovered.append(row)
+
+    section_titles = [s.get('title') for s in sections if isinstance(s, dict) and _nonempty(s.get('title'))]
+    if console:
+        console.print(f'  [dim]合并 {len(batch_results)} 批合成结果（{len(sections)} 节），汇总全局 meta[/dim]')
+    meta_resp = _call_json(
+        _SYNTHESIS_SYSTEM,
+        _META_MERGE_TASK + json.dumps({'batch_metas': batch_metas, 'section_titles': section_titles}, ensure_ascii=False),
+        cfg,
+        'synthesis-meta',
+        console=console,
+    )
+    merged_meta = meta_resp.get('meta') if isinstance(meta_resp.get('meta'), dict) else meta_resp
+    return {'meta': merged_meta, 'sections': sections, 'excluded': excluded, 'uncovered': uncovered}
+
+
 def distill_skill(raw_path: str, source_info: dict, cfg: dict, console=None, *, force: bool = False) -> list[dict]:
     """Extract a source-backed synthesis; failures never become heuristic success."""
     trace = TraceRecorder(cfg, source_info.get('source_hash', ''))
@@ -708,7 +950,7 @@ def distill_skill(raw_path: str, source_info: dict, cfg: dict, console=None, *, 
         try:
             try:
                 settings = _settings(cfg)
-                if (any(settings[key] <= 0 for key in ('batch_chars', 'max_tokens', 'timeout', 'qpm'))
+                if (any(settings[key] <= 0 for key in ('batch_chars', 'synthesis_batch_units', 'max_tokens', 'timeout', 'qpm'))
                     or settings['max_retries'] < 0
                     or not all(math.isfinite(settings[key]) for key in ('qpm', 'temperature'))):
                     raise ValueError('resource budgets must be positive and finite')
@@ -754,64 +996,30 @@ def _distill_skill(raw_path: str, source_info: dict, cfg: dict, console=None, *,
         if not spans:
             raise DistillationError('empty source', stage='source-validate', category='contract')
         units, ignored = _inventory(spans, cfg, console)
-        if console: console.print(f'  [dim]{len(units)} 个来源要点，重组提炼正文[/dim]')
-        result = _call_json(_SYNTHESIS_SYSTEM, _SYNTHESIS_TASK + json.dumps({'source_units': units, 'source_spans': spans}, ensure_ascii=False), cfg, 'synthesis', console=console)
-        payload = _build_synthesis_payload(spans, units, ignored, result)
-        errors = validate_distillation(payload, schema_version=SCHEMA_VERSION)
-        disallowed_exclusions = _find_disallowed_exclusions(payload, units)
-        if disallowed_exclusions:
-            errors = list(errors) + ['disallowed attribution exclusion: ' + ', '.join(e['source_id'] for e in disallowed_exclusions)]
+        max_units = _settings(cfg)['synthesis_batch_units']
+        syn_batches = _split_units_for_synthesis(units, spans, max_units)
+        if len(syn_batches) == 1:
+            if console: console.print(f'  [dim]{len(units)} 个来源要点，重组提炼正文[/dim]')
+            batch_results = _synthesize_batch_recursive(units, spans, cfg, 'synthesis', is_partial=False, console=console)
+        else:
+            if console: console.print(f'  [dim]{len(units)} 个来源要点，分 {len(syn_batches)} 批重组提炼正文（每批上限 {max_units}）[/dim]')
+            batch_results = []
+            for idx, b_units in enumerate(syn_batches, 1):
+                if console: console.print(f'  [dim]合成批次 {idx}/{len(syn_batches)}，{len(b_units)} 个要点[/dim]')
+                batch_results.extend(_synthesize_batch_recursive(b_units, spans, cfg, f'synthesis-{idx}', is_partial=True, console=console))
+        if len(batch_results) == 1:
+            result = batch_results[0]
+            result, payload, errors, issues = _repair_synthesis_result(spans, units, ignored, result, cfg, is_partial=False, console=console)
+        else:
+            result = _merge_batch_results(batch_results, cfg, console=console)
+            payload = _build_synthesis_payload(spans, units, ignored, result)
+            errors = validate_distillation(payload, schema_version=SCHEMA_VERSION)
+            disallowed_exclusions = _find_disallowed_exclusions(payload, units)
+            if disallowed_exclusions:
+                errors = list(errors) + ['disallowed attribution exclusion: ' + ', '.join(e['source_id'] for e in disallowed_exclusions)]
+            issues = _collect_synthesis_issues(payload, units, errors)[3] + disallowed_exclusions if errors else []
         if errors:
-            missing, unknown_refs, invalid_uncovered, issues = _collect_synthesis_issues(payload, units, errors)
-            issues.extend(disallowed_exclusions)
-            unit_by_id = {u['id']: u for u in units}
-            span_by_id = {s['id']: s for s in spans}
-            valid_unit_ids = [u['id'] for u in units]
-            for repair_attempt in range(1, _MAX_SYNTHESIS_REPAIRS + 1):
-                if not _can_repair_synthesis(errors, missing, unknown_refs, invalid_uncovered, disallowed_exclusions):
-                    break
-                if console:
-                    target_ids = ', '.join(
-                        missing or [e['source_id'] for e in disallowed_exclusions] or unknown_refs or [e['path'] for e in invalid_uncovered]
-                    )
-                    console.print(f'  [dim]台账处置不完整（{target_ids}），执行第 {repair_attempt}/{_MAX_SYNTHESIS_REPAIRS} 次定点修复[/dim]')
-                focus_ids = sorted(set(missing) | {e['source_id'] for e in disallowed_exclusions})
-                missing_units = [unit_by_id[uid] for uid in focus_ids if uid in unit_by_id]
-                relevant_span_ids = {sid for u in missing_units for sid in (u.get('span_ids') or [])}
-                relevant_spans = [span_by_id[sid] for sid in sorted(relevant_span_ids) if sid in span_by_id]
-                repair_input = {
-                    'missing_unit_ids': missing,
-                    'missing_units': missing_units,
-                    'unknown_source_ids': unknown_refs,
-                    'invalid_uncovered': invalid_uncovered,
-                    'disallowed_exclusions': disallowed_exclusions,
-                    'valid_unit_ids': valid_unit_ids,
-                    'relevant_source_spans': relevant_spans,
-                    'previous_synthesis': {
-                        'meta': result.get('meta'),
-                        'sections': payload['sections'],
-                        'excluded': payload['excluded'],
-                        'uncovered': payload['uncovered'],
-                    },
-                }
-                result = _call_json(
-                    _SYNTHESIS_SYSTEM,
-                    _SYNTHESIS_REPAIR_TASK + json.dumps(repair_input, ensure_ascii=False),
-                    cfg,
-                    'synthesis-repair',
-                    console=console,
-                )
-                payload = _build_synthesis_payload(spans, units, ignored, result)
-                errors = validate_distillation(payload, schema_version=SCHEMA_VERSION)
-                disallowed_exclusions = _find_disallowed_exclusions(payload, units)
-                if disallowed_exclusions:
-                    errors = list(errors) + ['disallowed attribution exclusion: ' + ', '.join(e['source_id'] for e in disallowed_exclusions)]
-                if not errors:
-                    break
-                missing, unknown_refs, invalid_uncovered, issues = _collect_synthesis_issues(payload, units, errors)
-                issues.extend(disallowed_exclusions)
-            if errors:
-                raise DistillationError('; '.join(errors), stage='synthesis-validate', category='contract', validation_errors=issues)
+            raise DistillationError('; '.join(errors), stage='synthesis-validate', category='contract', validation_errors=issues)
         meta = result.get('meta')
         if not isinstance(meta, dict) or not _nonempty(meta.get('name')) or not _nonempty(meta.get('intent')):
             meta_problems = ['not_an_object'] if not isinstance(meta, dict) else [

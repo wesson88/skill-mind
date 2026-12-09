@@ -4,6 +4,12 @@
 
 将 GitHub 上的 `SKILL.md` 提炼为可复用的知识与方法，保存为 Obsidian 笔记或 Agent Skill。Skill 提取采用“来源台账 → 跨章节重组 → 双向语义审计”，保留原理、理由、步骤、示例教训、例外与依赖，避免逐章英译中、照抄和无依据扩写。
 
+## 2.8.0：超长 SKILL 分批合成、length 即时折半与全局 meta 汇总（基于 2.7.1）
+
+- **按章节边界分批合成**：新增配置 `llm.synthesis_batch_units`（保守初值 `60`），当单份技能台账要点数超过阈值时，按原文 section 边界将 `units` 切批，每批仅传入本批 `units` 与关联 `relevant_source_spans`，并显式禁止将非本批要点记入 `uncovered`；所有批次由 Python 确定性合并并重排 `s0001..` / `k0001..` 后再做全量台账闭合校验。
+- **`finish_reason: length` 透出与即时折半**：错误信息直接携带 `finish_reason`；遇到 `length` 截断不再用同一输入盲目重试，直接将当前批次 `units` 折半递归合成，折至单要点仍截断时明确失败终止（防无限递归）。
+- **局部修复与全局 `meta` 汇总**：分批模式下每批先就地校验与局部修复；多批合并后补一次极短的 `synthesis-meta` 汇总调用，基于全部章节标题与各批局部 `meta` 生成整篇统一的 `name`、`intent` 与 `trigger_keywords`。
+
 ## 2.7.1：台账形状容错、纯身份去冗与合成期误排除拦截（基于 2.7.0）
 
 - **台账形状容错**：当单批台账 `units` 已合法覆盖本批全部 `span_ids` 而仅省略 `ignored_spans` 键时，自动按 `ignored_spans: []` 处理（零多余调用）；若仍缺 span 或形状异常（`invalid_inventory_shape`），纳入 `inventory-repair` 最多 1 次定点修复。
