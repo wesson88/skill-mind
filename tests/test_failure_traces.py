@@ -21,7 +21,7 @@ def response(value, finish='stop'):
         usage=SimpleNamespace(model_dump=lambda: {'prompt_tokens': 12, 'completion_tokens': 4, 'total_tokens': 16}))
 
 
-def test_missing_disposition_error_cache_contains_exact_unit_and_response_finish(tmp_path, monkeypatch):
+def test_missing_disposition_after_repairs_yields_incomplete_draft_without_recording_response(tmp_path, monkeypatch):
     raw, source, cfg = setup_source(tmp_path)
     monkeypatch.setattr(d, 'EXTRACT_CACHE_DIR', tmp_path/'cache')
     inv = {'units': [{'kind':'purpose', 'statement':'Diagnose failures', 'span_ids':['p0001']},
@@ -31,21 +31,19 @@ def test_missing_disposition_error_cache_contains_exact_unit_and_response_finish
     with patch('litellm.completion', side_effect=[response(json.dumps(inv)), response(json.dumps(syn)), response(json.dumps(syn)), response(json.dumps(syn))]), \
          patch.object(d,'resolve_llm_credentials',return_value={'model':'test/model','api_key':'local-test-key'}), \
          patch.object(d.time,'sleep'), patch.object(d,'save_draft') as save:
-        with pytest.raises(d.DistillationError) as caught:
-            d.distill_skill(str(raw),source,cfg)
-    assert 'u0001' in str(caught.value)
-    error = caught.value.diagnostic
-    assert error['stage']=='synthesis-validate' and error['category']=='contract'
-    assert error['finish_reason']=='stop'
-    assert any(row.get('unit_ids')==['u0001'] for row in error['validation_errors'])
+        drafts = d.distill_skill(str(raw),source,cfg)
+    draft = drafts[0]
+    assert draft['extract_complete'] is False
+    assert [row['source_id'] for row in draft['distillation']['uncovered']] == ['u0001']
+    assert 'missing_disposition' in draft['distillation']['uncovered'][0]['reason']
+    assert save.called
     events = [json.loads(p.read_text(encoding='utf-8')) for p in (tmp_path/'diagnostics').rglob('*.json')]
     repair_events = [ev for ev in events if ev.get('stage') == 'synthesis-repair' and ev.get('event_type') == 'attempt']
     assert len(repair_events) == 2
-    cache=json.loads(d._cache_path(source['source_hash'],cfg).read_text(encoding='utf-8'))
-    assert cache['complete'] is False and cache['error']==error
-    artifact=tmp_path/'diagnostics'/error['artifact_ref']
-    assert hashlib.sha256(artifact.read_bytes()).hexdigest()==error['artifact_sha256']
-    assert not save.called
+    # Raw model responses stay unrecorded by policy; only structural ids live in the draft's uncovered reason.
+    for ev in events:
+        assert ev['unavailable_reason']['response_content'] == 'not_recorded_by_policy'
+        assert 'Use evidence' not in json.dumps(ev, ensure_ascii=False)
 
 
 @pytest.mark.parametrize('failure,category,finish', [('not-json','parse','stop'), ('truncated','response','length'), ('provider','provider',None)])

@@ -4,6 +4,12 @@
 
 将 GitHub 上的 `SKILL.md` 提炼为可复用的知识与方法，保存为 Obsidian 笔记或 Agent Skill。Skill 提取采用“来源台账 → 跨章节重组 → 双向语义审计”，保留原理、理由、步骤、示例教训、例外与依赖，避免逐章英译中、照抄和无依据扩写。
 
+## 2.8.1：审计反例格式容错、合成缺处置兜底与调用开关台账约束（基于 2.8.0）
+
+- **审计反例平铺容错与提示收紧**：`source_gaps` 条目若把 `source_span_ids`/`source_quote`/`output_quote`/`explanation` 平铺在顶层、未嵌套进 `counterexample` 对象（或嵌套对象为空），新增 `audit_evidence.counterexample_of` 会据此组装反例，再交由原 `valid_counterexample` 按同样标准校验（引用的 span、原文摘录、输出摘录、说明均须合法），因此有据的遗漏不再被误判为 `UNKNOWN`；审计提示词同时明确要求 `counterexample` 必须是每个条目内的嵌套对象。
+- **合成缺处置兜底**：合成阶段经 2 次定点修复后，若剩余错误仅为「来源单元缺少处置」（`missing_disposition`），不再中止整篇提炼，而是把这些单元自动登记到 `uncovered` 并写明原因，草稿照常产出但 `extract_complete=false`，交由后续审计与人工复核；存在其他契约错误（未知 id、非法 uncovered、误排除、重叠等）时仍按原样失败。多批合并后的全局校验同样适用。原始模型响应仍按策略不落盘（`not_recorded_by_policy`），兜底信息只以单元 id 与原因的形式记录在草稿 `uncovered` 中。
+- **调用开关台账约束**：台账提示词与台账修复提示词明确要求 frontmatter 中的操作性调用开关（如 `disable-model-invocation`、`user-invocable`）必须作为来源单元保留，含此类开关的 span 不得归入 `ignored_spans`。台账模板变化会改变 `template_hash`，旧提炼缓存自动失效。
+
 ## 2.8.0：超长 SKILL 分批合成、length 即时折半与全局 meta 汇总（基于 2.7.1）
 
 - **按章节边界分批合成**：新增配置 `llm.synthesis_batch_units`（保守初值 `60`），当单份技能台账要点数超过阈值时，按原文 section 边界将 `units` 切批，每批仅传入本批 `units` 与关联 `relevant_source_spans`，并显式禁止将非本批要点记入 `uncovered`；所有批次由 Python 确定性合并并重排 `s0001..` / `k0001..` 后再做全量台账闭合校验。
