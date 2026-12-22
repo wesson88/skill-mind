@@ -176,7 +176,7 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(drafts[0]['extract_complete'])
         self.assertTrue(d.has_reusable_distillation_cache(self.info['source_hash'], self.cfg))
 
-    def test_missing_disposition_repair_capped_at_two_attempts(self):
+    def test_missing_disposition_repair_capped_at_two_attempts_then_auto_uncovered(self):
         inv, good_syn = self.responses()
         broken_syn = {
             'meta': dict(good_syn['meta']),
@@ -189,16 +189,77 @@ class PipelineTests(unittest.TestCase):
         still_broken_1 = json.loads(json.dumps(broken_syn))
         still_broken_2 = json.loads(json.dumps(broken_syn))
         with patch.object(d, '_call_json', side_effect=[inv, broken_syn, still_broken_1, still_broken_2]) as call:
-            with self.assertRaises(d.DistillationError) as ctx:
-                d.distill_skill(str(self.raw), self.info, self.cfg)
+            drafts = d.distill_skill(str(self.raw), self.info, self.cfg)
         self.assertEqual(call.call_count, 4)
         self.assertEqual(call.call_args_list[2].args[3], 'synthesis-repair')
         self.assertEqual(call.call_args_list[3].args[3], 'synthesis-repair')
-        self.assertEqual(ctx.exception.stage, 'synthesis-validate')
-        self.assertEqual(ctx.exception.category, 'contract')
-        self.assertTrue(any(e.get('code') == 'missing_disposition' and e.get('unit_ids') == ['u0001']
-                            for e in (ctx.exception.validation_errors or [])))
+        draft = drafts[0]
+        uncovered = draft['distillation']['uncovered']
+        self.assertEqual([row['source_id'] for row in uncovered], ['u0001'])
+        self.assertIn('missing_disposition', uncovered[0]['reason'])
+        self.assertIn('定点修复', uncovered[0]['reason'])
+        self.assertFalse(draft['extract_complete'])
+        self.assertEqual(d.validate_distillation(draft['distillation'], schema_version=draft['schema_version']), [])
+        # Existing body content is preserved; the omitted unit is not invented into prose.
+        self.assertEqual(draft['distillation']['sections'][0]['items'][0]['source_ids'], ['u0002'])
         self.assertFalse(d.has_reusable_distillation_cache(self.info['source_hash'], self.cfg))
+
+    def test_auto_uncovered_does_not_mask_other_contract_errors(self):
+        inv, good_syn = self.responses()
+        broken_syn = {
+            'meta': dict(good_syn['meta']),
+            'sections': [{'id': 's1', 'title': '受理边界', 'items': [
+                {'id': 'k1', 'text': '退款业务不适用此限制。', 'source_ids': ['u0002', 'u9999']},
+            ]}],
+            'uncovered': [],
+            'excluded': [],
+        }
+        with patch.object(d, '_call_json', side_effect=[inv, broken_syn, json.loads(json.dumps(broken_syn)), json.loads(json.dumps(broken_syn))]) as call:
+            with self.assertRaises(d.DistillationError) as ctx:
+                d.distill_skill(str(self.raw), self.info, self.cfg)
+        self.assertEqual(call.call_count, 4)
+        self.assertEqual(ctx.exception.stage, 'synthesis-validate')
+        self.assertIn('u9999', str(ctx.exception))
+
+    def test_auto_uncovered_keeps_model_declared_uncovered_rows(self):
+        spans = d.parse_source_spans(SOURCE)
+        units = payload()['source_units']
+        result = {'meta': {'name': 'n', 'intent': 'i'},
+                  'sections': [{'title': 't', 'items': [{'text': '退款业务例外', 'source_ids': ['u0002']}]}],
+                  'excluded': [], 'uncovered': []}
+        payload_ = d._build_synthesis_payload(spans, units, [], result)
+        errors = d.validate_distillation(payload_, schema_version=d.SCHEMA_VERSION)
+        patched, new_payload, new_errors, _ = d._auto_uncover_missing_dispositions(spans, units, [], result, payload_, errors, [])
+        self.assertEqual(new_errors, [])
+        self.assertEqual([r['source_id'] for r in patched['uncovered']], ['u0001'])
+        self.assertEqual(result['uncovered'], [])  # input not mutated
+        # Malformed uncovered is not repaired by the fallback.
+        bad = dict(result, uncovered='none')
+        bad_payload = d._build_synthesis_payload(spans, units, [], bad)
+        bad_errors = d.validate_distillation(bad_payload, schema_version=d.SCHEMA_VERSION)
+        _, _, kept, _ = d._auto_uncover_missing_dispositions(spans, units, [], bad, bad_payload, bad_errors, [])
+        self.assertEqual(kept, bad_errors)
+
+    def test_merged_batch_result_missing_disposition_auto_uncovered(self):
+        # Multi-batch merge validates globally without another repair round; the same fallback applies.
+        spans = d.parse_source_spans(SOURCE)
+        units = payload()['source_units']
+        merged = {'meta': {'name': '合并', 'intent': '合并意图'}, 'sections': [
+            {'id': 's1', 'title': '受理', 'items': [{'id': 'k1', 'text': '未付款订单不得受理。', 'source_ids': ['u0001']}]},
+            {'id': 's2', 'title': '例外', 'items': [{'id': 'k2', 'text': '退款说明。', 'source_ids': ['u0001']}]}],
+            'excluded': [], 'uncovered': []}
+        merged_payload = d._build_synthesis_payload(spans, units, [], merged)
+        errors = d.validate_distillation(merged_payload, schema_version=d.SCHEMA_VERSION)
+        self.assertTrue(any(e.startswith('source units without a synthesis disposition:') for e in errors))
+        patched, _, new_errors, _ = d._auto_uncover_missing_dispositions(spans, units, [], merged, merged_payload, errors, [])
+        self.assertEqual(new_errors, [])
+        self.assertEqual([r['source_id'] for r in patched['uncovered']], ['u0002'])
+
+    def test_inventory_prompts_keep_operational_invocation_switches_as_units(self):
+        for prompt in (d._INVENTORY_TASK, d._INVENTORY_REPAIR_TASK):
+            self.assertIn('disable-model-invocation', prompt)
+            self.assertIn('user-invocable', prompt)
+        self.assertIn('不得放入 ignored_spans', d._INVENTORY_REPAIR_TASK)
 
     def test_non_repairable_contract_error_skips_repair(self):
         inv, good_syn = self.responses()

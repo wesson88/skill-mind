@@ -569,3 +569,54 @@ def test_metadata_claim_id_cannot_collide_with_content_id(audit_case):
     report = audit_case.run()
     assert report.verdict == "UNKNOWN"
     assert "collision" in " ".join(report.integrity_errors).lower()
+
+
+def _flat_gap(case, **overrides):
+    span = case.draft['distillation']['source_spans'][-1]
+    gap = {'span_id': 'skill-example:' + span['id'],
+           'statement': 'The exception limiting discarded assumptions is absent.',
+           'reason': "The source's explicit exception has no output counterpart."}
+    gap.update(witness(case, ''))
+    gap.update(overrides)
+    return gap
+
+
+def test_flat_source_gap_counterexample_is_accepted_as_grounded_fail(audit_case):
+    audit_case.response['source_gaps'] = [_flat_gap(audit_case)]
+    report = audit_case.run()
+    assert report.verdict == 'FAIL'
+    assert report.source_inventory_status == 'FAIL'
+
+
+def test_empty_nested_counterexample_falls_back_to_flat_fields(audit_case):
+    audit_case.response['source_gaps'] = [_flat_gap(audit_case, counterexample={})]
+    assert audit_case.run().verdict == 'FAIL'
+
+
+@pytest.mark.parametrize('defect', [
+    {'source_quote': 'not present in the cited span'},
+    {'source_span_ids': ['skill-example:p9999']},
+    {'explanation': ''},
+    {'output_quote': 'fabricated output excerpt'},
+])
+def test_flat_source_gap_counterexample_still_requires_grounding(audit_case, defect):
+    audit_case.response['source_gaps'] = [_flat_gap(audit_case, **defect)]
+    report = audit_case.run()
+    assert report.verdict == 'UNKNOWN'
+    assert report.source_inventory_status == 'UNKNOWN'
+
+
+def test_invalid_nested_counterexample_is_not_rescued_by_flat_fields(audit_case):
+    audit_case.response['source_gaps'] = [_flat_gap(audit_case, counterexample={'source_quote': 'x'})]
+    assert audit_case.run().verdict == 'UNKNOWN'
+
+
+def test_audit_prompt_requires_nested_counterexample_objects(audit_case):
+    cfg = {"llm": {"model": "openai/auditor", "api_key": "k", "max_retries": 0}}
+    reply = SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content=json.dumps(audit_case.response)))])
+    with patch("litellm.completion", return_value=reply) as completion:
+        audit_case.call_model("full source", [audit_case.draft], cfg)
+    prompt = completion.call_args.kwargs["messages"][1]["content"]
+    assert "NESTED counterexample object" in prompt
+    assert "never flatten" in prompt
+    assert "source_gaps:[{span_id,statement,reason,counterexample?}]" in prompt

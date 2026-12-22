@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from skillmind.config import get_vault_dir, load_config, resolve_llm_credentials
-from skillmind.audit_evidence import source_identity, valid_counterexample
+from skillmind.audit_evidence import counterexample_of, source_identity, valid_counterexample
 
 PROMPT_VERSION = "semantic_audit_v5"  # Exclusions require whole-unit semantic evidence.
 WEAK_DISPLAY_WEIGHT = 0.5  # Legacy auditor's display weight; not a quality criterion.
@@ -234,9 +234,10 @@ def _call_semantic_audit(source_text: str, drafts: list[dict], cfg: dict) -> dic
         "Return {coverage:[{source_id,status:complete|weak|missing,reason,item_ids:[]}], "
         "claims:[{item_id,status:supported|unsupported|unknown,reason}], "
         "synthesis:{status:PASS|FAIL|UNKNOWN,reason}, "
-        "source_gaps:[{span_id,statement,reason}]}.\n"
+        "source_gaps:[{span_id,statement,reason,counterexample?}]}.\n"
         "For EVERY weak/missing coverage, unsupported claim, FAIL synthesis and source_gap, "
-        "add counterexample with EXACTLY these fields: "
+        "add a NESTED counterexample object as the value of that entry's counterexample key, "
+        "with EXACTLY these fields: "
         "{source_span_ids:[namespaced actual span id],source_quote:exact nonempty source excerpt,"
         "output_quote:exact candidate excerpt,explanation:concrete semantic mismatch}. "
         "source_span_ids must be unique and actual; source_quote must occur in a cited span. "
@@ -244,6 +245,9 @@ def _call_semantic_audit(source_text: str, drafts: list[dict], cfg: dict) -> dic
         "claim witnesses must quote that specific claim; gaps must cite their span_id. "
         "Only missing coverage and source_gaps may use empty output_quote. "
         "Synthesis witnesses must quote actual output. Never fabricate quotes. "
+        "counterexample MUST be a nested object inside each coverage row, claim row, "
+        "synthesis object and source_gaps entry; never flatten source_span_ids, source_quote, "
+        "output_quote or explanation onto the entry itself. "
         "If a judgment cannot be established, use unknown/UNKNOWN instead of unsupported or FAIL. "
         "Positive reason explains checks performed.\n"
         "coverage must contain every expected source_id exactly once, claims every "
@@ -515,7 +519,7 @@ def _evaluate(report: SemanticAuditReport, result: Any, drafts: list[dict]) -> N
         for gap in gaps:
             if (not isinstance(gap, dict) or not isinstance(gap.get('span_id'), str) or gap['span_id'] not in spans
                 or not _has_text(gap.get('statement')) or not _has_text(gap.get('reason'))
-                or not valid_counterexample(gap.get('counterexample'), spans, list(outputs.values()),
+                or not valid_counterexample(counterexample_of(gap), spans, list(outputs.values()),
                                             allowed_spans={gap['span_id']}, allow_empty_output=True)):
                 errors.append('source_gaps: invalid or absent source inventory counterexample')
                 if report.source_inventory_status != 'FAIL':

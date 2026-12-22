@@ -54,3 +54,26 @@ def valid_counterexample(value, spans: dict[str, str], outputs: list[str], *,
         (output == '' and allow_empty_output) or
         (bool(output.strip()) and any(output in candidate for candidate in outputs))
     )
+
+
+_COUNTEREXAMPLE_FIELDS = ('source_span_ids', 'source_quote', 'output_quote', 'explanation')
+
+
+def counterexample_of(entry):
+    """Return an entry's nested counterexample, tolerating a flattened witness.
+
+    Auditors are told to nest the witness under ``counterexample``. Some
+    responses instead place ``source_span_ids``/``source_quote``/``output_quote``/
+    ``explanation`` directly on the entry. When the nested object is absent or
+    empty, rebuild it from those flat fields; the caller still validates the
+    result with :func:`valid_counterexample`, so nothing is accepted that a
+    nested witness would not also have to satisfy.
+    """
+    if not isinstance(entry, dict):
+        return None
+    nested = entry.get('counterexample')
+    if isinstance(nested, dict) and nested:
+        return nested
+    if any(field in entry for field in _COUNTEREXAMPLE_FIELDS):
+        return {field: entry.get(field) for field in _COUNTEREXAMPLE_FIELDS}
+    return nested

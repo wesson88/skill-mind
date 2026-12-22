@@ -364,6 +364,7 @@ _INVENTORY_TASK = '''梳理下面来源片段的全部有意义内容，建立�
 可以合并重复表述，但不得合并掉条件差别、例外、数字、命令及案例教训。不能补常识或推测理由。
 每个单元用中文短述一个有意义的知识点，保留足以支持后续完整提炼的细节，不按标题机械一对一拆分。
 用途/触发、调用开关、操作依赖等方法内容与纯致谢/上游 credits 必须在此阶段建立独立单元（separate source units），即便它们共享同一 frontmatter 或 span。用途单元不能混写作者/机构/致谢链接，纯署名单元不混写用途、开关或依赖；原技能名称/slug 由系统元数据保存，不要为 frontmatter 中仅含 `name:` 等纯来源身份标识符的内容单独建立单元（若整段 span 仅含纯名称/装饰标识可归入 ignored_spans；若与 `description:` 共享同一 span，只为 `description` 中的用途、适用场景、触发条件或开关建立单元）。
+操作性调用开关（如 frontmatter 中的 `disable-model-invocation`、`user-invocable`、`disable_model_invocation` 等控制是否允许模型/用户调用的字段）属于方法知识，无论取值为 true 或 false，都必须作为来源单元（可与用途单元分开单独记录）保留，含有这类开关的 span 必须被某个 unit 引用，绝不能因为它们看起来像元数据、名称或装饰标识而归入 ignored_spans；只有不含用途、开关、依赖等任何方法内容的纯名称/纯装饰 span 才可忽略。
 纯 credits 仍须作为显式来源单元记录，不得藏入 ignored_spans 或直接丢弃；后续综合阶段才决定 excluded。kind 根据含义选择现有枚举，不凭 kind 判定能否排除。
 独立条件、否定、例外与封闭术语/禁用词列表的每个成员都必须完整记录，不能以“等”代替；明确各限制针对的对象，必要时拆分单元，避免后续合并丢项。
 内容完整指有意义的语义完整，而非每个演示字面值都搬运。案例单元记录情境、处理、结果与教训；示例提交哈希、虚构项目标识和逐句对话不是通用方法，不要把它们列为必留知识。操作阈值、命令、例外和影响案例教训的具体差异仍须保留。
@@ -426,6 +427,7 @@ _INVENTORY_REPAIR_TASK = '''上一次来源台账梳理未通过闭合或结构�
 1. 输入 batch_spans 中的每个 span_id 必须恰好归入 units[].span_ids 或 ignored_spans[].span_id 之一，不得遗漏也不得重复归属。
 2. span_ids 仅允许引用本批 batch_spans 中的真实 id；kind 仅允许 purpose/concept/principle/procedure/decision/constraint/exception/pitfall/example/dependency。
 3. 纯致谢/credits 须作为独立 unit 记录，不得藏入 ignored_spans；ignored_spans 每项必须含唯一有效 span_id 与非空 reason。
+4. 含操作性调用开关（如 `disable-model-invocation`、`user-invocable`）或用途/依赖等其他方法内容的 span 必须归入 units，不得放入 ignored_spans。
 输出格式与原台账阶段完全一致，严格输出 JSON 对象。
 修复上下文：
 '''
@@ -777,6 +779,58 @@ def _relevant_spans_for_units(batch_units: list[dict], spans: list[dict]) -> lis
     return [s for s in spans if s.get('id') in needed]
 
 
+_AUTO_UNCOVERED_REASON = (
+    '合成阶段在 {n} 次定点修复后仍未给该来源单元登记处置（missing_disposition）；'
+    '系统自动登记为 uncovered，交由后续语义审计与人工复核判断'
+)
+
+
+def _auto_uncover_missing_dispositions(
+    spans: list[dict],
+    units: list[dict],
+    ignored: list[dict],
+    result: dict,
+    payload: dict,
+    errors: list[str],
+    issues: list[dict],
+    *,
+    console=None,
+) -> tuple[dict, dict, list[str], list[dict]]:
+    """After exhausted repairs, turn only-missing dispositions into explicit uncovered rows.
+
+    Applies solely when every remaining error is the missing-disposition error and
+    ``uncovered`` is a list (or absent). Any other contract problem (unknown ids,
+    invalid uncovered rows, disallowed exclusions, overlaps, malformed shape)
+    still fails as before. The auto-registered units keep the draft incomplete
+    (``extract_complete=false``), so nothing is silently approved.
+    """
+    if not errors or not isinstance(result, dict):
+        return result, payload, errors, issues
+    if not all(err.startswith('source units without a synthesis disposition:') for err in errors):
+        return result, payload, errors, issues
+    missing = _collect_synthesis_issues(payload, units, errors)[0]
+    if not missing:
+        return result, payload, errors, issues
+    rows = result.get('uncovered')
+    if rows is None and 'uncovered' not in result:
+        rows = []
+    if not isinstance(rows, list):
+        return result, payload, errors, issues
+    reason = _AUTO_UNCOVERED_REASON.format(n=_MAX_SYNTHESIS_REPAIRS)
+    patched = dict(result)
+    patched['uncovered'] = list(rows) + [{'source_id': uid, 'reason': reason} for uid in missing]
+    new_payload = _build_synthesis_payload(spans, units, ignored, patched)
+    new_errors = validate_distillation(new_payload, schema_version=SCHEMA_VERSION)
+    disallowed = _find_disallowed_exclusions(new_payload, units)
+    if disallowed:
+        new_errors = list(new_errors) + ['disallowed attribution exclusion: ' + ', '.join(e['source_id'] for e in disallowed)]
+    if new_errors:
+        return result, payload, errors, issues
+    if console:
+        console.print(f'  [yellow]定点修复 {_MAX_SYNTHESIS_REPAIRS} 次后仍缺处置（{", ".join(missing)}），已自动登记为 uncovered，草稿标记为不完整待复核[/yellow]')
+    return patched, new_payload, [], []
+
+
 def _repair_synthesis_result(
     spans: list[dict],
     units: list[dict],
@@ -843,7 +897,7 @@ def _repair_synthesis_result(
             return result, payload, [], []
         missing, unknown_refs, invalid_uncovered, issues = _collect_synthesis_issues(payload, units, errors)
         issues.extend(disallowed_exclusions)
-    return result, payload, errors, issues
+    return _auto_uncover_missing_dispositions(spans, units, ignored, result, payload, errors, issues, console=console)
 
 
 def _synthesize_batch_recursive(
@@ -1018,6 +1072,8 @@ def _distill_skill(raw_path: str, source_info: dict, cfg: dict, console=None, *,
             if disallowed_exclusions:
                 errors = list(errors) + ['disallowed attribution exclusion: ' + ', '.join(e['source_id'] for e in disallowed_exclusions)]
             issues = _collect_synthesis_issues(payload, units, errors)[3] + disallowed_exclusions if errors else []
+            result, payload, errors, issues = _auto_uncover_missing_dispositions(
+                spans, units, ignored, result, payload, errors, issues, console=console)
         if errors:
             raise DistillationError('; '.join(errors), stage='synthesis-validate', category='contract', validation_errors=issues)
         meta = result.get('meta')
